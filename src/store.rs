@@ -1,0 +1,602 @@
+//! Versioned JSON persistence for application state and workspace import/export.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use rune::Waker;
+use serde::{Deserialize, Serialize};
+
+use crate::state::{
+    ApiKeyLocation, AppSettings, AuthType, BodyType, EnvVarRow, Environment, HeaderRow, KvRow,
+    MethodChoice, PostmanState, RequestDraft, RequestTab, TreeNode, Workspace,
+};
+
+const STATE_VERSION: u32 = 1;
+
+#[derive(Clone, Serialize, Deserialize)]
+struct KvSnapshot {
+    name: String,
+    value: String,
+}
+
+impl KvSnapshot {
+    fn from_row(row: &KvRow) -> Self {
+        Self {
+            name: row.name.text.clone(),
+            value: row.value.text.clone(),
+        }
+    }
+
+    fn into_row(self) -> KvRow {
+        KvRow::new(self.name, self.value)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct RequestSnapshot {
+    name: String,
+    method: String,
+    url: String,
+    active_tab: String,
+    headers: Vec<KvSnapshot>,
+    body: String,
+    #[serde(default)]
+    params: Vec<KvSnapshot>,
+    #[serde(default)]
+    body_type: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    auth_type: String,
+    #[serde(default)]
+    auth_username: String,
+    #[serde(default)]
+    auth_password: String,
+    #[serde(default)]
+    auth_token: String,
+    #[serde(default)]
+    auth_api_key: String,
+    #[serde(default)]
+    auth_api_key_value: String,
+    #[serde(default)]
+    auth_api_key_location: String,
+    script_enabled: bool,
+    script: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct TreeNodeSnapshot {
+    id: u64,
+    name: String,
+    #[serde(rename = "type")]
+    node_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expanded: Option<bool>,
+    #[serde(default)]
+    children: Vec<TreeNodeSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    draft: Option<RequestSnapshot>,
+}
+
+impl TreeNodeSnapshot {
+    fn from_node(node: &TreeNode) -> Self {
+        match node {
+            TreeNode::Folder {
+                id,
+                name,
+                expanded,
+                children,
+            } => Self {
+                id: *id,
+                name: name.clone(),
+                node_type: "folder".to_owned(),
+                expanded: Some(*expanded),
+                children: children.iter().map(Self::from_node).collect(),
+                draft: None,
+            },
+            TreeNode::Request { id, name, draft } => Self {
+                id: *id,
+                name: name.clone(),
+                node_type: "request".to_owned(),
+                expanded: None,
+                children: Vec::new(),
+                draft: Some(RequestSnapshot {
+                    name: draft.name.clone(),
+                    method: draft.method.id().to_owned(),
+                    url: draft.url.text.clone(),
+                    active_tab: match draft.active_tab {
+                        RequestTab::Headers => "headers",
+                        RequestTab::Body => "body",
+                        RequestTab::Script => "script",
+                        RequestTab::Params => "params",
+                        RequestTab::Auth => "auth",
+                        RequestTab::Tests => "tests",
+                    }
+                    .to_owned(),
+                    headers: draft.headers.iter().map(KvSnapshot::from_row).collect(),
+                    params: draft.params.iter().map(KvSnapshot::from_row).collect(),
+                    body_type: draft.body_type.id().to_owned(),
+                    description: draft.description.text.clone(),
+                    tags: draft.tags.clone(),
+                    auth_type: draft.auth.auth_type.clone().id().to_owned(),
+                    auth_username: draft.auth.username.text.clone(),
+                    auth_password: draft.auth.password.text.clone(),
+                    auth_token: draft.auth.token.text.clone(),
+                    auth_api_key: draft.auth.api_key.text.clone(),
+                    auth_api_key_value: draft.auth.api_key_value.text.clone(),
+                    auth_api_key_location: match draft.auth.api_key_location {
+                        crate::state::ApiKeyLocation::Header => "header",
+                        crate::state::ApiKeyLocation::Query => "query",
+                    }
+                    .to_owned(),
+                    body: draft.body.text.clone(),
+                    script_enabled: draft.script_enabled,
+                    script: draft.script.text.clone(),
+                }),
+            },
+        }
+    }
+
+    fn into_node(self, waker: Option<Waker>) -> Result<TreeNode, String> {
+        if self.node_type == "folder" {
+            let children = self
+                .children
+                .into_iter()
+                .map(|child| child.into_node(waker.clone()))
+                .collect::<Result<Vec<_>, _>>()?;
+            return Ok(TreeNode::Folder {
+                id: self.id,
+                name: self.name,
+                expanded: self.expanded.unwrap_or(true),
+                children,
+            });
+        }
+        let snap = self
+            .draft
+            .ok_or_else(|| format!("Request node '{}' has no draft data", self.name))?;
+        let mut draft = RequestDraft::new(snap.name, waker);
+        draft.method = MethodChoice::from_id(&snap.method);
+        draft.url = rune::TextEdit::new(snap.url);
+        draft.active_tab = match snap.active_tab.as_str() {
+            "body" => RequestTab::Body,
+            "script" => RequestTab::Script,
+            "params" => RequestTab::Params,
+            "auth" => RequestTab::Auth,
+            "tests" => RequestTab::Tests,
+            _ => RequestTab::Headers,
+        };
+        draft.headers = snap
+            .headers
+            .into_iter()
+            .map(KvSnapshot::into_row)
+            .collect::<Vec<HeaderRow>>();
+        if draft.headers.is_empty() {
+            draft.headers.push(HeaderRow::new("", ""));
+        }
+        draft.params = snap
+            .params
+            .into_iter()
+            .map(KvSnapshot::into_row)
+            .collect::<Vec<HeaderRow>>();
+        if draft.params.is_empty() {
+            draft.params.push(HeaderRow::new("", ""));
+        }
+        draft.body_type = BodyType::from_id(&snap.body_type);
+        draft.description = rune::TextEdit::new(snap.description.clone());
+        draft.tags = snap.tags.clone();
+        draft.auth.auth_type = AuthType::from_id(&snap.auth_type);
+        draft.auth.username = rune::TextEdit::new(snap.auth_username.clone());
+        draft.auth.password = rune::TextEdit::new(snap.auth_password.clone());
+        draft.auth.token = rune::TextEdit::new(snap.auth_token.clone());
+        draft.auth.api_key = rune::TextEdit::new(snap.auth_api_key.clone());
+        draft.auth.api_key_value = rune::TextEdit::new(snap.auth_api_key_value.clone());
+        draft.auth.api_key_location = match snap.auth_api_key_location.as_str() {
+            "query" => ApiKeyLocation::Query,
+            _ => ApiKeyLocation::Header,
+        };
+        draft.body = rune::TextEdit::new(snap.body);
+        draft.script_enabled = snap.script_enabled;
+        draft.script = rune::TextEdit::new(snap.script);
+        Ok(TreeNode::Request {
+            id: self.id,
+            name: self.name,
+            draft: Box::new(draft),
+        })
+    }
+
+    fn remap_ids(&mut self, next_id: &mut u64) {
+        self.id = *next_id;
+        *next_id += 1;
+        for child in &mut self.children {
+            child.remap_ids(next_id);
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct EnvironmentSnapshot {
+    id: u64,
+    name: String,
+    vars: Vec<KvSnapshot>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct WorkspaceSnapshot {
+    id: u64,
+    name: String,
+    tree: Vec<TreeNodeSnapshot>,
+    #[serde(default)]
+    environments: Vec<EnvironmentSnapshot>,
+}
+
+impl WorkspaceSnapshot {
+    fn from_workspace(ws: &Workspace) -> Self {
+        Self {
+            id: ws.id,
+            name: ws.name.clone(),
+            tree: ws.tree.iter().map(TreeNodeSnapshot::from_node).collect(),
+            environments: ws
+                .environments
+                .iter()
+                .map(|env| EnvironmentSnapshot {
+                    id: env.id,
+                    name: env.name.clone(),
+                    vars: env.vars.iter().map(KvSnapshot::from_row).collect(),
+                })
+                .collect(),
+        }
+    }
+
+    fn into_workspace(self, waker: Option<Waker>) -> Result<Workspace, String> {
+        let tree = self
+            .tree
+            .into_iter()
+            .map(|node| node.into_node(waker.clone()))
+            .collect::<Result<Vec<_>, _>>()?;
+        let environments = self
+            .environments
+            .into_iter()
+            .map(|env| Environment {
+                id: env.id,
+                name: env.name,
+                vars: env
+                    .vars
+                    .into_iter()
+                    .map(KvSnapshot::into_row)
+                    .collect::<Vec<EnvVarRow>>(),
+            })
+            .collect();
+        Ok(Workspace {
+            id: self.id,
+            name: self.name,
+            tree,
+            environments,
+        })
+    }
+
+    /// Assigns fresh IDs to the workspace, every tree node and every environment.
+    fn with_fresh_ids(
+        mut self,
+        next_id: &mut u64,
+        waker: Option<Waker>,
+    ) -> Result<Workspace, String> {
+        self.id = *next_id;
+        *next_id += 1;
+        for node in &mut self.tree {
+            node.remap_ids(next_id);
+        }
+        for env in &mut self.environments {
+            env.id = *next_id;
+            *next_id += 1;
+        }
+        self.into_workspace(waker)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct StateFile {
+    version: u32,
+    settings: AppSettings,
+    active_workspace_id: u64,
+    active_environment_id: Option<u64>,
+    workspaces: Vec<WorkspaceSnapshot>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct WorkspaceFile {
+    version: u32,
+    workspace: WorkspaceSnapshot,
+}
+
+/// Default user data directory. Can be overridden with `APICRAFT_DATA` for isolated profiles.
+pub fn default_data_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("APICRAFT_DATA") {
+        return Some(PathBuf::from(dir));
+    }
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        return Some(PathBuf::from(appdata).join("APICraft"));
+    }
+    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".apicraft"))
+}
+
+pub fn state_file(dir: &Path) -> PathBuf {
+    dir.join("state.json")
+}
+
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, String> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let text = fs::read_to_string(path).map_err(|err| format!("{}: {err}", path.display()))?;
+    let parsed = serde_json::from_str(&text).map_err(|err| format!("{}: {err}", path.display()))?;
+    Ok(Some(parsed))
+}
+
+fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|err| format!("{}: {err}", parent.display()))?;
+    }
+    let text = serde_json::to_string_pretty(value).map_err(|err| err.to_string())?;
+    let temp = path.with_extension("json.tmp");
+    fs::write(&temp, text).map_err(|err| format!("{}: {err}", temp.display()))?;
+    fs::rename(&temp, path).map_err(|err| format!("{}: {err}", path.display()))?;
+    Ok(())
+}
+
+impl PostmanState {
+    fn snapshot(&self) -> StateFile {
+        StateFile {
+            version: STATE_VERSION,
+            settings: self.settings.clone(),
+            active_workspace_id: self.active_workspace_id,
+            active_environment_id: self.active_environment_id,
+            workspaces: self
+                .workspaces
+                .iter()
+                .map(WorkspaceSnapshot::from_workspace)
+                .collect(),
+        }
+    }
+
+    fn restore(&mut self, file: StateFile) -> Result<(), String> {
+        if file.version != STATE_VERSION {
+            return Err(format!(
+                "Unsupported state file version {} (expected {})",
+                file.version, STATE_VERSION
+            ));
+        }
+        let waker = self.waker.clone();
+        let mut next_id = 1_u64;
+        let mut workspaces = Vec::new();
+        for snap in file.workspaces {
+            let mut ws = snap.into_workspace(waker.clone())?;
+            ws.id = {
+                let id = next_id;
+                next_id += 1;
+                id
+            };
+            for node in &mut ws.tree {
+                renumber_ids(node, &mut next_id);
+            }
+            for env in &mut ws.environments {
+                env.id = {
+                    let id = next_id;
+                    next_id += 1;
+                    id
+                };
+            }
+            workspaces.push(ws);
+        }
+        if workspaces.is_empty() {
+            return Err("State file contains no workspaces.".to_owned());
+        }
+        self.workspaces = workspaces;
+        self.next_id = next_id;
+        self.settings = file.settings;
+        self.active_workspace_id = file.active_workspace_id;
+        self.active_environment_id = file.active_environment_id;
+        self.selected_node = None;
+        self.open_tabs.clear();
+        self.dialog = None;
+        self.close_context_menu();
+        self.workspace_picker.close();
+        self.environment_picker.close();
+        if !self
+            .workspaces
+            .iter()
+            .any(|ws| ws.id == self.active_workspace_id)
+        {
+            self.active_workspace_id = self.workspaces[0].id;
+        }
+        if !self
+            .active_workspace()
+            .environments
+            .iter()
+            .any(|env| Some(env.id) == self.active_environment_id)
+        {
+            self.active_environment_id = None;
+        }
+        let first = crate::state::tree::first_request_id(&self.active_workspace().tree);
+        self.active_request_id = first.unwrap_or_else(|| self.create_blank_request());
+        self.open_tabs.push(self.active_request_id);
+        self.selected_node = Some(self.active_request_id);
+        Ok(())
+    }
+
+    /// Loads the auto-saved state file. Returns `true` when a file was restored.
+    pub fn load_from_disk(&mut self, path: &Path) -> Result<bool, String> {
+        let Some(file) = read_json::<StateFile>(path)? else {
+            self.last_saved = serde_json::to_string(&self.snapshot()).unwrap_or_default();
+            return Ok(false);
+        };
+        self.restore(file)?;
+        self.last_saved = serde_json::to_string(&self.snapshot()).unwrap_or_default();
+        Ok(true)
+    }
+
+    /// Writes the current state to `path`.
+    pub fn save_to_disk(&self, path: &Path) -> Result<(), String> {
+        write_json(path, &self.snapshot())
+    }
+
+    /// Debounced auto-save called from the app poll loop.
+    pub fn maybe_auto_save(&mut self, now: f64) {
+        let Some(dir) = self.data_dir.clone() else {
+            return;
+        };
+        if now - self.last_save_check < 0.5 {
+            return;
+        }
+        self.last_save_check = now;
+        let Ok(serialized) = serde_json::to_string(&self.snapshot()) else {
+            return;
+        };
+        if serialized == self.last_saved {
+            return;
+        }
+        match self.save_to_disk(&state_file(&dir)) {
+            Ok(()) => {
+                self.last_saved = serialized;
+                self.storage_error = None;
+            }
+            Err(err) => self.storage_error = Some(err),
+        }
+    }
+
+    /// Serializes the active workspace for export.
+    pub fn export_workspace_json(&self) -> Result<String, String> {
+        let file = WorkspaceFile {
+            version: STATE_VERSION,
+            workspace: WorkspaceSnapshot::from_workspace(self.active_workspace()),
+        };
+        serde_json::to_string_pretty(&file).map_err(|err| err.to_string())
+    }
+
+    /// Imports a workspace JSON document with fresh IDs and activates it.
+    pub fn import_workspace_json(&mut self, text: &str) -> Result<String, String> {
+        let file: WorkspaceFile =
+            serde_json::from_str(text).map_err(|err| format!("Invalid workspace file: {err}"))?;
+        if file.version != STATE_VERSION {
+            return Err(format!(
+                "Unsupported workspace file version {} (expected {})",
+                file.version, STATE_VERSION
+            ));
+        }
+        let mut next_id = self.next_id;
+        let waker = self.waker.clone();
+        let workspace = file
+            .workspace
+            .with_fresh_ids(&mut next_id, waker)
+            .map_err(|err| format!("Invalid workspace tree: {err}"))?;
+        self.next_id = next_id;
+        let name = workspace.name.clone();
+        let id = workspace.id;
+        self.workspaces.push(workspace);
+        self.switch_workspace(id);
+        Ok(name)
+    }
+}
+
+fn renumber_ids(node: &mut TreeNode, next_id: &mut u64) {
+    match node {
+        TreeNode::Folder { id, children, .. } => {
+            *id = *next_id;
+            *next_id += 1;
+            for child in children {
+                renumber_ids(child, next_id);
+            }
+        }
+        TreeNode::Request { id, .. } => {
+            *id = *next_id;
+            *next_id += 1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::ResponseView;
+
+    #[test]
+    fn state_roundtrip_preserves_requests_environments_and_settings() {
+        let mut state = PostmanState::default();
+        state.settings = AppSettings {
+            proxy_mode: crate::state::ProxyMode::Custom,
+            proxy_url: "http://127.0.0.1:8080".into(),
+            no_proxy: "localhost".into(),
+            ignore_ssl_errors: true,
+            ..AppSettings::default()
+        };
+        let dir = std::env::temp_dir().join(format!("apicraft-store-{}", std::process::id()));
+        let file = state_file(&dir);
+        state.save_to_disk(&file).expect("save state");
+        let mut loaded = PostmanState::default();
+        assert!(loaded.load_from_disk(&file).expect("load state"));
+        assert_eq!(loaded.settings, state.settings);
+        assert_eq!(loaded.workspaces.len(), state.workspaces.len());
+        assert_eq!(loaded.active_request_id, state.active_request_id);
+        assert_eq!(
+            loaded.active_draft().unwrap().url.text,
+            state.active_draft().unwrap().url.text
+        );
+        assert_eq!(
+            loaded.active_environment().unwrap().name,
+            state.active_environment().unwrap().name
+        );
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn workspace_import_assigns_fresh_ids() {
+        let mut state = PostmanState::default();
+        let exported = state.export_workspace_json().expect("export");
+        let old_ids: Vec<u64> = state
+            .active_workspace()
+            .tree
+            .iter()
+            .flat_map(|node| match node {
+                TreeNode::Folder { id, children, .. } => std::iter::once(*id)
+                    .chain(children.iter().map(|child| child.id()))
+                    .collect::<Vec<_>>(),
+                TreeNode::Request { id, .. } => vec![*id],
+            })
+            .collect();
+        let imported = state.import_workspace_json(&exported).expect("import");
+        assert_eq!(imported, "Default");
+        assert_eq!(state.workspaces.len(), 2);
+        let new_ids: Vec<u64> = state
+            .active_workspace()
+            .tree
+            .iter()
+            .flat_map(|node| match node {
+                TreeNode::Folder { id, children, .. } => std::iter::once(*id)
+                    .chain(children.iter().map(|child| child.id()))
+                    .collect::<Vec<_>>(),
+                TreeNode::Request { id, .. } => vec![*id],
+            })
+            .collect();
+        assert!(new_ids.iter().all(|id| !old_ids.contains(id)));
+    }
+
+    #[test]
+    fn response_state_is_not_persisted() {
+        let mut state = PostmanState::default();
+        if let Some(draft) = state.active_draft_mut() {
+            draft.response = Some(ResponseView {
+                status: 200,
+                reason: "OK".into(),
+                body: "secret response".into(),
+                bytes_received: 15,
+                body_file: None,
+                headers: vec![],
+                duration_ms: 0,
+                test_results: vec![],
+            });
+        }
+        let json = serde_json::to_string(&state.snapshot()).expect("serialize");
+        assert!(!json.contains("secret response"));
+    }
+}

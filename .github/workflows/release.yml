@@ -1,0 +1,74 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-release-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Build release
+        run: cargo build --release --verbose
+
+      - name: Package release artifacts
+        shell: pwsh
+        run: |
+          $version = "${{ github.ref_name }}"
+          $outDir = "release-pkg"
+          New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+
+          # Copy the executable
+          Copy-Item "target/release/apicraft.exe" -Destination "$outDir/apicraft.exe"
+
+          # Copy assets
+          Copy-Item -Recurse "assets" -Destination "$outDir/assets"
+
+          # Copy license and readme
+          Copy-Item "LICENSE" -Destination "$outDir/LICENSE"
+          Copy-Item "README.md" -Destination "$outDir/README.md"
+
+          # Create zip archive
+          Compress-Archive -Path "$outDir/*" -DestinationPath "apicraft-${version}-windows-x64.zip" -Force
+
+      - name: Create GitHub Release and upload assets
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: APICraft ${{ github.ref_name }}
+          body: |
+            ## APICraft ${{ github.ref_name }}
+
+            Windows portable release. Extract the zip and run `apicraft.exe`.
+
+            ### Included
+            - `apicraft.exe` - Application binary
+            - `assets/` - Application icons and resources
+            - `LICENSE` - MIT License
+            - `README.md` - User guide
+
+            ### Requirements
+            - Windows 10 or later
+          files: apicraft-*.zip
+          draft: false
+          prerelease: false

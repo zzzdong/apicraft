@@ -1,0 +1,346 @@
+use super::*;
+
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
+
+use crate::state::{AppSettings, Dialog, ProxyMode};
+
+fn spawn_proxy() -> (String, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind proxy");
+    let addr = listener.local_addr().expect("proxy addr");
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("proxy accept");
+        stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+        let mut request_line = String::new();
+        reader.read_line(&mut request_line).expect("request line");
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).expect("header line");
+            if line.trim().is_empty() {
+                break;
+            }
+        }
+        assert!(
+            request_line.starts_with("GET http://example.invalid/proxied HTTP/1.1"),
+            "expected absolute-form proxy request, got: {request_line}"
+        );
+        let body = "served-by-proxy";
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(response.as_bytes()).expect("proxy reply");
+    });
+    (format!("http://{addr}"), handle)
+}
+
+#[test]
+fn custom_proxy_routes_requests_through_hyper_proxy_connector() {
+    let (proxy_url, proxy_thread) = spawn_proxy();
+    let mut rt = runtime();
+    rt.update(|s, _| {
+        s.settings = AppSettings {
+            proxy_mode: ProxyMode::Custom,
+            proxy_url: proxy_url.clone(),
+            no_proxy: String::new(),
+            ignore_ssl_errors: false,
+            ..AppSettings::default()
+        };
+        s.active_draft_mut().unwrap().url = TextEdit::new("http://example.invalid/proxied");
+    });
+    rt.click("send");
+    wait_for_reply(&mut rt);
+
+    let response = rt.state.active_draft().unwrap().response.as_ref().unwrap();
+    assert_eq!(response.status, 200);
+    assert_eq!(response.body, "served-by-proxy");
+    proxy_thread.join().expect("proxy thread");
+}
+
+#[test]
+fn settings_dialog_configures_proxy_and_ssl_verification() {
+    let mut rt = runtime();
+    assert!(
+        rt.find("open-settings").is_some(),
+        "settings icon button is laid out"
+    );
+    rt.click("open-settings");
+    rt.frame(0.0);
+    assert!(rt.find("settings-dialog").is_some());
+    assert!(rt.find("settings-proxy-row").is_some());
+    assert!(rt.find("settings-ssl-row").is_some());
+    assert!(rt.find("settings-proxy-url").is_some());
+    assert!(rt.find("settings-no-proxy").is_some());
+
+    rt.click("settings-proxy-picker-trigger");
+    rt.frame(0.0);
+    assert!(
+        rt.find("settings-proxy-picker-option-2").is_some(),
+        "proxy mode picker lists the Custom option"
+    );
+    rt.click("settings-proxy-picker-option-2");
+    rt.frame(0.0);
+
+    rt.update(|s, _| {
+        if let Some(Dialog::Settings(draft)) = &mut s.dialog {
+            draft.proxy_url = TextEdit::new("http://127.0.0.1:8080");
+            draft.no_proxy = TextEdit::new("localhost");
+            draft.ignore_ssl_errors = true;
+        }
+    });
+    rt.click("dialog-save");
+    rt.frame(0.0);
+    assert!(rt.state.dialog.is_none());
+    assert_eq!(rt.state.settings.proxy_mode, ProxyMode::Custom);
+    assert_eq!(rt.state.settings.proxy_url, "http://127.0.0.1:8080");
+    assert_eq!(rt.state.settings.no_proxy, "localhost");
+    assert!(rt.state.settings.ignore_ssl_errors);
+}
+
+#[test]
+fn curl_dialog_imports_and_generates_commands() {
+    let mut rt = runtime();
+    assert!(
+        rt.find("open-curl").is_some(),
+        "cURL icon button is laid out"
+    );
+    rt.click("open-curl");
+    rt.frame(0.0);
+    assert!(rt.find("curl-dialog").is_some());
+    assert!(rt.find("curl-input").is_some());
+    let generated = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("curl-output"))
+        .expect("generated cURL output");
+    let _ = generated;
+
+    rt.update(|s, _| {
+        s.dialog = Some(Dialog::Curl {
+            input: TextEdit::new(
+                "curl -X POST 'http://127.0.0.1:8787/imported' -H 'X-From: curl' -d 'hello=curl'",
+            ),
+            error: None,
+        });
+    });
+    rt.frame(0.0);
+    rt.click("curl-import");
+    rt.frame(0.0);
+
+    assert!(rt.state.dialog.is_none());
+    let draft = rt.state.active_draft().unwrap();
+    assert_eq!(draft.method, crate::state::MethodChoice::Post);
+    assert_eq!(draft.url.text, "http://127.0.0.1:8787/imported");
+    assert_eq!(draft.headers[0].name.text, "X-From");
+    assert_eq!(draft.headers[0].value.text, "curl");
+    assert_eq!(draft.body.text, "hello=curl");
+    let generated = rt.state.generated_curl();
+    assert!(generated.contains("--data-raw 'hello=curl'"), "{generated}");
+    assert!(generated.contains("'http://127.0.0.1:8787/imported'"));
+}
+
+#[test]
+fn workspace_import_export_buttons_are_exposed_with_tooltips() {
+    let rt = runtime();
+    let elements = rt.elements();
+    for key in [
+        "import-workspace",
+        "export-workspace",
+        "open-settings",
+        "open-curl",
+    ] {
+        let element = elements
+            .iter()
+            .find(|element| element.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing button {key}"));
+        assert!(element.help.is_some(), "{key} needs a tooltip");
+    }
+}
+
+#[test]
+fn auto_save_writes_and_restores_state_file() {
+    let mut rt = runtime();
+    let dir = std::env::temp_dir().join(format!("apicraft-autosave-{}", std::process::id()));
+    rt.update(|s, _| {
+        s.data_dir = Some(dir.clone());
+        s.active_draft_mut().unwrap().url = TextEdit::new("http://autosave.local/check");
+        s.last_save_check = 0.0;
+    });
+    rt.frame(0.6);
+    assert!(
+        rt.state.storage_error.is_none(),
+        "{:?}",
+        rt.state.storage_error
+    );
+
+    let file = crate::store::state_file(&dir);
+    assert!(file.exists(), "auto-save wrote state.json");
+
+    let mut restored = PostmanState::default();
+    assert!(restored.load_from_disk(&file).expect("reload state"));
+    assert_eq!(
+        restored.active_draft().unwrap().url.text,
+        "http://autosave.local/check"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+fn spawn_streaming_server(bytes: usize, delay: Duration) -> (String, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind streaming server");
+    let addr = listener.local_addr().expect("server addr");
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).expect("read head");
+            if line.trim().is_empty() {
+                break;
+            }
+        }
+        thread::sleep(delay);
+        let head =
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {bytes}\r\nConnection: close\r\n\r\n");
+        if stream.write_all(head.as_bytes()).is_err() {
+            return;
+        }
+        let chunk = vec![b'x'; 64 * 1024];
+        let mut sent = 0;
+        while sent < bytes {
+            let take = (bytes - sent).min(chunk.len());
+            if stream.write_all(&chunk[..take]).is_err() {
+                return;
+            }
+            sent += take;
+        }
+    });
+    (format!("http://{addr}"), handle)
+}
+
+#[test]
+fn large_response_streams_to_a_file_instead_of_memory() {
+    let size = 3 * 1024 * 1024;
+    let (base, server) = spawn_streaming_server(size, Duration::ZERO);
+    let mut rt = runtime();
+    rt.update(|s, _| {
+        s.settings.memory_limit_mb = 1;
+        s.active_draft_mut().unwrap().url = TextEdit::new(format!("{base}/large"));
+    });
+    rt.click("send");
+    wait_for_reply(&mut rt);
+
+    let response = rt
+        .state
+        .active_draft()
+        .unwrap()
+        .response
+        .clone()
+        .expect("response");
+    assert_eq!(response.status, 200);
+    assert_eq!(response.bytes_received, size as u64);
+    assert_eq!(response.body.len(), crate::state::MAX_PREVIEW_BYTES);
+    let path = response.body_file.expect("body streamed to disk");
+    assert_eq!(std::fs::metadata(&path).expect("file").len(), size as u64);
+    assert!(rt.find("response-file-row").is_some());
+    assert!(rt.find("save-response").is_some());
+    std::fs::remove_file(&path).ok();
+    server.join().expect("server thread");
+}
+
+#[test]
+fn request_timeout_aborts_a_silent_server() {
+    let (base, server) = spawn_streaming_server(16, Duration::from_secs(5));
+    let mut rt = runtime();
+    rt.update(|s, _| {
+        s.settings.request_timeout_secs = 1;
+        s.active_draft_mut().unwrap().url = TextEdit::new(format!("{base}/slow"));
+    });
+    let started = Instant::now();
+    rt.click("send");
+    wait_for_reply(&mut rt);
+    assert!(started.elapsed() < Duration::from_secs(4));
+    let error = rt
+        .state
+        .active_draft()
+        .unwrap()
+        .error
+        .as_deref()
+        .expect("timeout error");
+    assert!(error.contains("timed out"), "{error}");
+    server.join().expect("server thread");
+}
+
+#[test]
+fn patch_options_and_trace_send_through_hyper() {
+    let server = TestServer::start(3);
+    let mut rt = runtime();
+    for (index, method) in [
+        MethodChoice::Patch,
+        MethodChoice::Options,
+        MethodChoice::Trace,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        rt.update(|s, _| {
+            let draft = s.active_draft_mut().unwrap();
+            draft.method = method;
+            draft.url = TextEdit::new(server.url(&format!("/m-{index}")));
+        });
+        rt.click("send");
+        wait_for_reply(&mut rt);
+        assert_eq!(
+            rt.state
+                .active_draft()
+                .unwrap()
+                .response
+                .as_ref()
+                .unwrap()
+                .status,
+            200
+        );
+    }
+    let captured = server.join();
+    assert_eq!(captured.len(), 3);
+    for (index, method) in [
+        MethodChoice::Patch,
+        MethodChoice::Options,
+        MethodChoice::Trace,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(
+            captured[index]
+                .request_line
+                .starts_with(&format!("{} /m-{index} ", method.label())),
+            "got: {}",
+            captured[index].request_line
+        );
+    }
+}
+
+#[test]
+fn cancelled_token_aborts_execute_http() {
+    let token = tokio_util::sync::CancellationToken::new();
+    token.cancel();
+    let result = crate::state::http::execute_http(
+        ::http::Method::GET,
+        "http://127.0.0.1:1/unused".to_owned(),
+        vec![],
+        String::new(),
+        AppSettings::default(),
+        token,
+    );
+    assert_eq!(result.err().as_deref(), Some("Request cancelled"));
+}
+
+#[test]
+fn tls_config_installs_no_verify_only_when_requested() {
+    let strict = crate::net::tls::client_config(false).expect("strict config");
+    let permissive = crate::net::tls::client_config(true).expect("permissive config");
+    assert!(!format!("{strict:?}").contains("NoVerify"));
+    assert!(format!("{permissive:?}").contains("NoVerify"));
+}

@@ -1,0 +1,902 @@
+//! Application state: workspaces, collections, request tabs, environments and actions.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use ::http::Uri;
+use anomaly_rune_ui::{MenuEntry, MenuState, PickerOption, PickerState};
+use rune::{TextEdit, Tx, Waker};
+
+/// Largest response prefix kept in memory for display (64 KiB); larger bodies stream to a file.
+pub const MAX_PREVIEW_BYTES: usize = 64 * 1024;
+/// Per-entry CPU budget for a pre-request script.
+pub const SCRIPT_TIME_LIMIT: Duration = Duration::from_millis(250);
+/// Reachable heap budget for a pre-request script (64 MiB).
+pub const SCRIPT_MEMORY_LIMIT: usize = 64 << 20;
+
+pub mod draft;
+pub mod http;
+pub mod method;
+pub mod settings;
+#[cfg(test)]
+mod tests;
+pub mod tree;
+
+pub use draft::*;
+pub use method::MethodChoice;
+pub use settings::{AppSettings, ProxyMode, SettingsDraft};
+pub use tree::TreeNode;
+use tree::{
+    clone_tree_node, collect_request_ids, find_draft, find_draft_mut, find_node, find_node_mut,
+    first_request_id, for_each_draft_mut, insert_after, insert_node, remove_node,
+};
+
+/// One environment with its key/value variables.
+pub struct Environment {
+    pub id: u64,
+    pub name: String,
+    pub vars: Vec<EnvVarRow>,
+}
+
+impl Environment {
+    pub fn variables(&self) -> Vec<(String, String)> {
+        self.vars
+            .iter()
+            .filter_map(|row| {
+                let name = row.name.text.trim();
+                if name.is_empty() {
+                    return None;
+                }
+                Some((name.to_owned(), row.value.text.clone()))
+            })
+            .collect()
+    }
+}
+
+pub struct Workspace {
+    pub id: u64,
+    pub name: String,
+    pub tree: Vec<TreeNode>,
+    pub environments: Vec<Environment>,
+}
+
+pub enum Dialog {
+    WorkspaceName {
+        editing_id: Option<u64>,
+        name: TextEdit,
+    },
+    RenameNode {
+        id: u64,
+        name: TextEdit,
+    },
+    Environment {
+        editing_id: Option<u64>,
+        name: TextEdit,
+        vars: Vec<EnvVarRow>,
+    },
+    Settings(Box<SettingsDraft>),
+    Curl {
+        input: TextEdit,
+        error: Option<String>,
+    },
+    Message {
+        title: String,
+        body: String,
+    },
+    History,
+}
+
+pub struct PostmanState {
+    pub dark: Option<bool>,
+    pub waker: Option<Waker>,
+    pub settings: AppSettings,
+    /// Directory holding the auto-saved state file; `None` disables auto-save (used by tests).
+    pub data_dir: Option<PathBuf>,
+    /// Last serialized snapshot written to disk, used to debounce auto-save.
+    pub(crate) last_saved: String,
+    pub(crate) last_save_check: f64,
+    pub storage_error: Option<String>,
+    pub workspaces: Vec<Workspace>,
+    pub active_workspace_id: u64,
+    pub active_environment_id: Option<u64>,
+    pub selected_node: Option<u64>,
+    pub open_tabs: Vec<u64>,
+    pub active_request_id: u64,
+    pub workspace_picker: PickerState,
+    pub environment_picker: PickerState,
+    pub context_menu: MenuState,
+    pub context_target: Option<u64>,
+    pub context_point: Option<[f32; 2]>,
+    pub sidebar_open: bool,
+    pub dialog: Option<Dialog>,
+    pub next_id: u64,
+    /// Sent request history, newest first.
+    pub history: Vec<crate::state::draft::RequestHistoryEntry>,
+    /// Next ID for a history entry.
+    pub next_history_id: u64,
+    /// Cookie jar shared across all requests.
+    pub cookie_jar: crate::state::draft::CookieJar,
+    /// Currently selected response tab ("json", "raw", "headers", "tests").
+    pub response_body_view: String,
+    /// Pretty-print JSON in the response body view.
+    pub response_pretty: bool,
+    /// Active sidebar tab: Collection / History / Environment.
+    pub sidebar_tab: SidebarTab,
+}
+
+/// Sidebar tab selection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SidebarTab {
+    #[default]
+    Collection,
+    History,
+    Environment,
+}
+
+impl SidebarTab {
+    pub const ALL: [Self; 3] = [Self::Collection, Self::History, Self::Environment];
+
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Collection => "sidebar-tab-collection",
+            Self::History => "sidebar-tab-history",
+            Self::Environment => "sidebar-tab-environment",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Collection => "Collection",
+            Self::History => "History",
+            Self::Environment => "Environment",
+        }
+    }
+}
+
+impl Default for PostmanState {
+    fn default() -> Self {
+        let mut state = Self {
+            dark: None,
+            waker: None,
+            settings: AppSettings::default(),
+            data_dir: if cfg!(test) {
+                None
+            } else {
+                crate::store::default_data_dir()
+            },
+            last_saved: String::new(),
+            last_save_check: 0.0,
+            storage_error: None,
+            workspaces: Vec::new(),
+            active_workspace_id: 0,
+            active_environment_id: None,
+            selected_node: None,
+            open_tabs: Vec::new(),
+            active_request_id: 0,
+            workspace_picker: PickerState::new(),
+            environment_picker: PickerState::new(),
+            context_menu: MenuState::new(),
+            context_target: None,
+            context_point: None,
+            sidebar_open: true,
+            dialog: None,
+            next_id: 1,
+            history: Vec::new(),
+            next_history_id: 1,
+            cookie_jar: CookieJar::default(),
+            response_body_view: "json".to_string(),
+            response_pretty: true,
+            sidebar_tab: SidebarTab::Collection,
+        };
+
+        let ws_id = state.take_id();
+        let folder_id = state.take_id();
+        let get_id = state.take_id();
+        let post_id = state.take_id();
+        let env_id = state.take_id();
+
+        let mut get = state.make_draft("Get hello");
+        get.url = TextEdit::new("{{base_url}}/hello");
+        get.set_headers(&[("Accept", "text/plain")]);
+
+        let mut post = state.make_draft("Post echo");
+        post.method = MethodChoice::Post;
+        post.url = TextEdit::new("{{base_url}}/echo");
+        post.set_headers(&[("X-Request-Id", "demo"), ("Accept", "text/plain")]);
+        post.body = TextEdit::new("hello from APICraft\nsecond line");
+        post.script_enabled = true;
+        post.script = TextEdit::new(
+            "setHeader(\"X-From-Script\", \"ready\");\nsetQuery(\"scene\", \"ready\");\nconsole.log(\"script ready\");",
+        );
+
+        let env = Environment {
+            id: env_id,
+            name: "Local".to_owned(),
+            vars: vec![
+                EnvVarRow::new("base_url", "http://127.0.0.1:8787"),
+                EnvVarRow::new("token", "local-token"),
+            ],
+        };
+        let workspace = Workspace {
+            id: ws_id,
+            name: "Default".to_owned(),
+            tree: vec![TreeNode::Folder {
+                id: folder_id,
+                name: "Getting started".to_owned(),
+                expanded: true,
+                children: vec![
+                    TreeNode::Request {
+                        id: get_id,
+                        name: "Get hello".to_owned(),
+                        draft: Box::new(get),
+                    },
+                    TreeNode::Request {
+                        id: post_id,
+                        name: "Post echo".to_owned(),
+                        draft: Box::new(post),
+                    },
+                ],
+            }],
+            environments: vec![env],
+        };
+        state.workspaces.push(workspace);
+        state.active_workspace_id = ws_id;
+        state.active_environment_id = Some(env_id);
+        state.open_tabs = vec![get_id, post_id];
+        state.active_request_id = get_id;
+        state.selected_node = Some(get_id);
+        state
+    }
+}
+
+impl PostmanState {
+    fn take_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    fn make_draft(&self, name: impl Into<String>) -> RequestDraft {
+        RequestDraft::new(name, self.waker.clone())
+    }
+
+    /// Attach the app's waker to every existing and future request's `Latest` slot.
+    pub fn install_waker(&mut self, waker: Waker) {
+        self.waker = Some(waker.clone());
+        for workspace in &mut self.workspaces {
+            for_each_draft_mut(&mut workspace.tree, &mut |draft| {
+                draft.latest.set_waker(waker.clone());
+            });
+        }
+    }
+
+    pub fn active_workspace(&self) -> &Workspace {
+        self.workspaces
+            .iter()
+            .find(|workspace| workspace.id == self.active_workspace_id)
+            .expect("active workspace exists")
+    }
+
+    pub fn active_workspace_mut(&mut self) -> &mut Workspace {
+        let id = self.active_workspace_id;
+        self.workspaces
+            .iter_mut()
+            .find(|workspace| workspace.id == id)
+            .expect("active workspace exists")
+    }
+
+    pub fn active_environment(&self) -> Option<&Environment> {
+        let id = self.active_environment_id?;
+        self.active_workspace()
+            .environments
+            .iter()
+            .find(|env| env.id == id)
+    }
+
+    pub fn active_environment_vars(&self) -> Vec<(String, String)> {
+        self.active_environment()
+            .map(Environment::variables)
+            .unwrap_or_default()
+    }
+
+    pub fn active_draft(&self) -> Option<&RequestDraft> {
+        let id = self.active_request_id;
+        find_draft(&self.active_workspace().tree, id)
+    }
+
+    pub fn active_draft_mut(&mut self) -> Option<&mut RequestDraft> {
+        let id = self.active_request_id;
+        find_draft_mut(&mut self.active_workspace_mut().tree, id)
+    }
+
+    pub fn draft_by_id(&self, id: u64) -> Option<&RequestDraft> {
+        find_draft(&self.active_workspace().tree, id)
+    }
+
+    pub fn selected_folder_id(&self) -> Option<u64> {
+        let id = self.selected_node?;
+        find_node(&self.active_workspace().tree, id)
+            .and_then(|node| if node.is_folder() { Some(id) } else { None })
+    }
+
+    pub fn send_active(&mut self, tx: &mut Tx) {
+        let vars = self.active_environment_vars();
+        let settings = self.settings.clone();
+        // Compute cookie header before borrowing draft mutably.
+        let cookie_header = {
+            if let Some(draft) = self.active_draft() {
+                if let Ok(uri) = draft.url.text.parse::<::http::Uri>() {
+                    if let Some(domain) = uri.host() {
+                        let path = uri.path();
+                        self.cookie_jar.cookie_header(domain, path)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(draft) = self.active_draft_mut() {
+            if let Some(cookie_header) = cookie_header {
+                let cookie_header_cloned = cookie_header.clone();
+                let has_cookie = {
+                    let headers = &draft.headers;
+                    headers
+                        .iter()
+                        .any(|h| h.name.text.eq_ignore_ascii_case("cookie"))
+                };
+                if has_cookie {
+                    for h in &mut draft.headers {
+                        if h.name.text.eq_ignore_ascii_case("cookie") {
+                            if !h.value.text.is_empty() {
+                                h.value.text =
+                                    format!("{}; {}", h.value.text, cookie_header_cloned);
+                            } else {
+                                h.value.text = cookie_header_cloned.clone();
+                            }
+                        }
+                    }
+                } else {
+                    draft
+                        .headers
+                        .push(HeaderRow::new("Cookie", cookie_header_cloned));
+                }
+            }
+            draft.send(&vars, settings, tx);
+        }
+    }
+
+    /// Poll every draft; multiple tabs may have independent in-flight requests.
+    pub fn poll_all(&mut self, tx: &mut Tx) -> bool {
+        let mut changed = false;
+        for workspace in &mut self.workspaces {
+            for_each_draft_mut(&mut workspace.tree, &mut |draft| {
+                let (draft_changed, entry) = draft.poll_latest(self.next_history_id, tx);
+                changed |= draft_changed;
+                if let Some(entry) = entry {
+                    self.next_history_id += 1;
+                    // Keep only the latest 200 entries.
+                    if self.history.len() >= 200 {
+                        self.history.remove(0);
+                    }
+                    self.history.push(entry);
+                }
+                // Process Set-Cookie headers from the response.
+                if let Some(response) = draft.response.as_ref() {
+                    for (name, value) in &response.headers {
+                        if name.eq_ignore_ascii_case("set-cookie")
+                            && let Some((cookie_name, cookie_value)) = value.split_once('=')
+                        {
+                            let cookie = Cookie::new(
+                                cookie_name.trim().to_owned(),
+                                cookie_value
+                                    .split(';')
+                                    .next()
+                                    .unwrap_or(cookie_value)
+                                    .trim()
+                                    .to_owned(),
+                                if let Ok(uri) = draft.url.text.parse::<Uri>() {
+                                    uri.host().unwrap_or("").to_owned()
+                                } else {
+                                    String::new()
+                                },
+                                if let Ok(uri) = draft.url.text.parse::<Uri>() {
+                                    uri.path().to_owned()
+                                } else {
+                                    String::new()
+                                },
+                            );
+                            self.cookie_jar.set_cookie(cookie);
+                        }
+                    }
+                }
+            });
+        }
+        changed
+    }
+
+    pub fn open_request(&mut self, id: u64) {
+        if !self.open_tabs.contains(&id) {
+            self.open_tabs.push(id);
+        }
+        self.active_request_id = id;
+        self.selected_node = Some(id);
+    }
+
+    pub fn close_tab(&mut self, id: u64) {
+        if let Some(draft) = self.draft_by_id(id) {
+            draft.cancel.cancel();
+        }
+        let position = self.open_tabs.iter().position(|&open| open == id);
+        if let Some(position) = position {
+            self.open_tabs.remove(position);
+        }
+        if self.active_request_id == id {
+            let next = self
+                .open_tabs
+                .get(
+                    position
+                        .unwrap_or(0)
+                        .min(self.open_tabs.len().saturating_sub(1)),
+                )
+                .copied();
+            self.active_request_id = next.unwrap_or_else(|| self.create_blank_request());
+        }
+        if self.selected_node == Some(id) {
+            self.selected_node = Some(self.active_request_id);
+        }
+    }
+
+    pub fn create_blank_request(&mut self) -> u64 {
+        let id = self.take_id();
+        let draft = Box::new(self.make_draft("Untitled request"));
+        let node = TreeNode::Request {
+            id,
+            name: "Untitled request".to_owned(),
+            draft,
+        };
+        let _ = insert_node(&mut self.active_workspace_mut().tree, None, node);
+        if !self.open_tabs.contains(&id) {
+            self.open_tabs.push(id);
+        }
+        self.active_request_id = id;
+        self.selected_node = Some(id);
+        id
+    }
+
+    pub fn new_request(&mut self, parent_folder_id: Option<u64>) {
+        let id = self.take_id();
+        let draft = Box::new(self.make_draft("Untitled request"));
+        let node = TreeNode::Request {
+            id,
+            name: "Untitled request".to_owned(),
+            draft,
+        };
+        let _ = insert_node(
+            &mut self.active_workspace_mut().tree,
+            parent_folder_id,
+            node,
+        );
+        self.open_request(id);
+    }
+
+    pub fn new_folder(&mut self, parent_folder_id: Option<u64>) {
+        let id = self.take_id();
+        let node = TreeNode::Folder {
+            id,
+            name: "New folder".to_owned(),
+            expanded: true,
+            children: Vec::new(),
+        };
+        let _ = insert_node(
+            &mut self.active_workspace_mut().tree,
+            parent_folder_id,
+            node,
+        );
+        self.selected_node = Some(id);
+    }
+
+    pub fn toggle_folder(&mut self, id: u64) {
+        if let Some(TreeNode::Folder { expanded, .. }) =
+            find_node_mut(&mut self.active_workspace_mut().tree, id)
+        {
+            *expanded = !*expanded;
+        }
+    }
+
+    pub fn rename_node(&mut self, id: u64, name: String) {
+        if let Some(node) = find_node_mut(&mut self.active_workspace_mut().tree, id) {
+            match node {
+                TreeNode::Folder { name: slot, .. } => *slot = name,
+                TreeNode::Request {
+                    name: slot, draft, ..
+                } => {
+                    *slot = name.clone();
+                    draft.name = name;
+                }
+            }
+        }
+    }
+
+    pub fn delete_node(&mut self, id: u64) {
+        let Some(removed) = remove_node(&mut self.active_workspace_mut().tree, id) else {
+            return;
+        };
+        let mut removed_requests = Vec::new();
+        collect_request_ids(&removed, &mut removed_requests);
+        for request_id in &removed_requests {
+            if let Some(draft) = self.draft_by_id(*request_id) {
+                draft.cancel.cancel();
+            }
+        }
+        self.open_tabs.retain(|tab| !removed_requests.contains(tab));
+        if removed_requests.contains(&self.active_request_id) {
+            self.active_request_id = self
+                .open_tabs
+                .first()
+                .copied()
+                .unwrap_or_else(|| self.create_blank_request());
+        }
+        if self.selected_node == Some(id) {
+            self.selected_node = None;
+        }
+    }
+
+    pub fn new_workspace(&mut self, name: String) -> u64 {
+        let id = self.take_id();
+        let folder_id = self.take_id();
+        let request_id = self.take_id();
+        let draft = Box::new(self.make_draft("Untitled request"));
+        let workspace = Workspace {
+            id,
+            name,
+            tree: vec![TreeNode::Folder {
+                id: folder_id,
+                name: "Collection".to_owned(),
+                expanded: true,
+                children: vec![TreeNode::Request {
+                    id: request_id,
+                    name: "Untitled request".to_owned(),
+                    draft,
+                }],
+            }],
+            environments: Vec::new(),
+        };
+        self.workspaces.push(workspace);
+        self.switch_workspace(id);
+        request_id
+    }
+
+    pub fn rename_workspace(&mut self, id: u64, name: String) {
+        if let Some(workspace) = self
+            .workspaces
+            .iter_mut()
+            .find(|workspace| workspace.id == id)
+        {
+            workspace.name = name;
+        }
+    }
+
+    pub fn delete_workspace(&mut self, id: u64) {
+        if self.workspaces.len() > 1 {
+            self.workspaces.retain(|workspace| workspace.id != id);
+            if self.active_workspace_id == id {
+                let first = self.workspaces[0].id;
+                self.switch_workspace(first);
+            }
+        } else {
+            self.workspaces.clear();
+            self.new_workspace("Default".to_owned());
+        }
+    }
+
+    pub fn switch_workspace(&mut self, id: u64) {
+        if id == self.active_workspace_id && !self.open_tabs.is_empty() {
+            return;
+        }
+        let prev_env_name = self
+            .active_environment_id
+            .and_then(|_id| self.active_environment().map(|e| e.name.clone()));
+        self.active_workspace_id = id;
+        // 尝试在新工作区中保留同名环境，避免切换后环境选择被丢弃。
+        self.active_environment_id = prev_env_name.as_deref().and_then(|name| {
+            self.active_workspace()
+                .environments
+                .iter()
+                .find(|e| e.name == name)
+                .map(|e| e.id)
+        });
+        self.workspace_picker.close();
+        self.environment_picker.close();
+        self.open_tabs.clear();
+        self.selected_node = None;
+        let first = first_request_id(&self.active_workspace().tree);
+        self.active_request_id = first.unwrap_or_else(|| self.create_blank_request());
+        self.open_tabs.push(self.active_request_id);
+        self.selected_node = Some(self.active_request_id);
+    }
+
+    pub fn new_environment(&mut self, name: String) -> u64 {
+        let id = self.take_id();
+        let env = Environment {
+            id,
+            name,
+            vars: vec![EnvVarRow::new("", "")],
+        };
+        self.active_workspace_mut().environments.push(env);
+        self.active_environment_id = Some(id);
+        self.environment_picker.close();
+        id
+    }
+
+    pub fn update_environment(&mut self, id: u64, name: String, vars: Vec<EnvVarRow>) {
+        if let Some(env) = self
+            .active_workspace_mut()
+            .environments
+            .iter_mut()
+            .find(|env| env.id == id)
+        {
+            env.name = name;
+            env.vars = vars;
+        }
+    }
+
+    pub fn delete_environment(&mut self, id: u64) {
+        self.active_workspace_mut()
+            .environments
+            .retain(|env| env.id != id);
+        if self.active_environment_id == Some(id) {
+            self.active_environment_id = None;
+        }
+    }
+
+    pub fn select_environment(&mut self, id: Option<u64>) {
+        self.active_environment_id = id;
+    }
+
+    pub fn open_workspace_dialog(&mut self, editing_id: Option<u64>) {
+        let name = editing_id
+            .and_then(|id| self.workspaces.iter().find(|ws| ws.id == id))
+            .map(|ws| ws.name.clone())
+            .unwrap_or_else(|| "New workspace".to_owned());
+        self.dialog = Some(Dialog::WorkspaceName {
+            editing_id,
+            name: TextEdit::new(name),
+        });
+    }
+
+    pub fn open_context_menu(&mut self, id: u64, x: f32, y: f32, entries: &[MenuEntry]) {
+        self.selected_node = Some(id);
+        self.context_target = Some(id);
+        self.context_point = Some([x, y]);
+        self.context_menu.open(entries);
+    }
+
+    pub fn close_context_menu(&mut self) {
+        self.context_menu.close();
+        self.context_target = None;
+        self.context_point = None;
+    }
+
+    pub fn is_folder(&self, id: u64) -> bool {
+        find_node(&self.active_workspace().tree, id).is_some_and(TreeNode::is_folder)
+    }
+
+    /// Deep-clones a request or folder with fresh IDs, inserts it next to the original and opens
+    /// the cloned request in a tab.
+    pub fn clone_node(&mut self, id: u64) -> Option<u64> {
+        let waker = self.waker.clone();
+        let mut next_id = self.next_id;
+        let cloned = {
+            let source = find_node(&self.active_workspace().tree, id)?;
+            clone_tree_node(source, &mut next_id, waker)
+        };
+        self.next_id = next_id;
+        let new_id = cloned.id();
+        let first_request = first_request_id(std::slice::from_ref(&cloned));
+        if insert_after(&mut self.active_workspace_mut().tree, id, cloned).is_err() {
+            return None;
+        }
+        self.selected_node = Some(new_id);
+        if let Some(request_id) = first_request {
+            self.open_request(request_id);
+            self.selected_node = Some(new_id);
+        }
+        Some(new_id)
+    }
+
+    pub fn open_rename_node_dialog(&mut self, id: u64) {
+        let Some(name) = find_node(&self.active_workspace().tree, id).map(|node| node.name())
+        else {
+            return;
+        };
+        self.dialog = Some(Dialog::RenameNode {
+            id,
+            name: TextEdit::new(name),
+        });
+    }
+
+    pub fn open_environment_dialog(&mut self, editing_id: Option<u64>) {
+        let (name, vars) = editing_id
+            .and_then(|id| {
+                self.active_workspace()
+                    .environments
+                    .iter()
+                    .find(|env| env.id == id)
+            })
+            .map(|env| {
+                (
+                    env.name.clone(),
+                    env.vars
+                        .iter()
+                        .map(|row| EnvVarRow::new(row.name.text.as_str(), row.value.text.as_str()))
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .unwrap_or_else(|| ("New environment".to_owned(), vec![EnvVarRow::new("", "")]));
+        self.dialog = Some(Dialog::Environment {
+            editing_id,
+            name: TextEdit::new(name),
+            vars,
+        });
+    }
+
+    pub fn commit_dialog(&mut self) {
+        let Some(dialog) = self.dialog.take() else {
+            return;
+        };
+        match dialog {
+            Dialog::WorkspaceName { editing_id, name } => {
+                let name = name.text.trim().to_owned();
+                if name.is_empty() {
+                    return;
+                }
+                match editing_id {
+                    Some(id) => self.rename_workspace(id, name),
+                    None => {
+                        self.new_workspace(name);
+                    }
+                }
+            }
+            Dialog::RenameNode { id, name } => {
+                let name = name.text.trim().to_owned();
+                if !name.is_empty() {
+                    self.rename_node(id, name);
+                }
+            }
+            Dialog::Environment {
+                editing_id,
+                name,
+                vars,
+            } => {
+                let name = name.text.trim().to_owned();
+                if name.is_empty() {
+                    return;
+                }
+                let vars = if vars.is_empty() {
+                    vec![EnvVarRow::new("", "")]
+                } else {
+                    vars
+                };
+                match editing_id {
+                    Some(id) => self.update_environment(id, name, vars),
+                    None => {
+                        let id = self.new_environment(name.clone());
+                        self.update_environment(id, name, vars);
+                    }
+                }
+            }
+            Dialog::Settings(draft) => self.settings = draft.apply(),
+            Dialog::Curl { .. } | Dialog::Message { .. } | Dialog::History => {}
+        }
+    }
+
+    /// Finds a request by display name in the active workspace tree.
+    pub fn request_id_named(&self, name: &str) -> Option<u64> {
+        fn walk(nodes: &[TreeNode], name: &str) -> Option<u64> {
+            for node in nodes {
+                match node {
+                    TreeNode::Request { id, name: slot, .. } if slot == name => return Some(*id),
+                    TreeNode::Folder { children, .. } => {
+                        if let Some(id) = walk(children, name) {
+                            return Some(id);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
+        walk(&self.active_workspace().tree, name)
+    }
+
+    pub fn workspace_options(&self) -> Vec<PickerOption> {
+        self.workspaces
+            .iter()
+            .map(|ws| PickerOption::new(ws.id.to_string(), ws.name.clone()))
+            .collect()
+    }
+
+    pub fn open_settings_dialog(&mut self) {
+        self.dialog = Some(Dialog::Settings(Box::new(SettingsDraft::from_settings(
+            &self.settings,
+        ))));
+    }
+
+    pub fn open_curl_dialog(&mut self) {
+        self.dialog = Some(Dialog::Curl {
+            input: TextEdit::new(""),
+            error: None,
+        });
+    }
+
+    #[allow(dead_code)]
+    pub fn open_history_dialog(&mut self) {
+        self.dialog = Some(Dialog::History);
+    }
+
+    /// Replay a history entry by copying its fields into the active draft.
+    #[allow(dead_code)]
+    pub fn replay_history_entry(&mut self, id: u64) {
+        let entry = match self.history.iter().find(|e| e.id == id) {
+            Some(e) => e.clone(),
+            None => return,
+        };
+        let Some(draft) = self.active_draft_mut() else {
+            return;
+        };
+        draft.method = MethodChoice::from_label(&entry.method).unwrap_or_default();
+        draft.url = TextEdit::new(entry.url.clone());
+        draft.headers = entry
+            .response_headers
+            .iter()
+            .map(|(name, value)| HeaderRow::new(name.clone(), value.clone()))
+            .collect();
+        if draft.headers.is_empty() {
+            draft.headers.push(HeaderRow::new("", ""));
+        }
+        draft.body = TextEdit::new(entry.response_body.clone());
+        draft.active_tab = RequestTab::Headers;
+    }
+
+    pub fn generated_curl(&self) -> String {
+        let Some(draft) = self.active_draft() else {
+            return String::new();
+        };
+        crate::curl::generate(draft)
+    }
+
+    pub fn apply_curl_command(&mut self, command: &str) -> Result<(), String> {
+        let parsed = crate::curl::parse(command)?;
+        let Some(draft) = self.active_draft_mut() else {
+            return Err("No active request to import into.".to_owned());
+        };
+        draft.url = TextEdit::new(parsed.url);
+        draft.set_headers(
+            &parsed
+                .headers
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_str()))
+                .collect::<Vec<_>>(),
+        );
+        draft.body = TextEdit::new(parsed.body);
+        if let Some(method) = parsed.method {
+            draft.method = method;
+        }
+        Ok(())
+    }
+
+    pub fn environment_options(&self) -> Vec<PickerOption> {
+        let mut options = vec![PickerOption::new("none", "No environment")];
+        options.extend(
+            self.active_workspace()
+                .environments
+                .iter()
+                .map(|env| PickerOption::new(env.id.to_string(), env.name.clone())),
+        );
+        options
+    }
+}

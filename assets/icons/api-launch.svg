@@ -1,0 +1,36 @@
+<!-- APICraft 应用图标：纸飞机 + 代码花括号，代表发送 API 请求 -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-labelledby="apicraft-title apicraft-desc">
+  <title id="apicraft-title">APICraft</title>
+  <desc id="apicraft-desc">A paper plane launching between code braces, representing an API request.</desc>
+  <defs>
+    <linearGradient id="apicraft-bg" x1="0" y1="0" x2="512" y2="512" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#4f46e5"/>
+      <stop offset="0.55" stop-color="#6d28d9"/>
+      <stop offset="1" stop-color="#9333ea"/>
+    </linearGradient>
+    <radialGradient id="apicraft-glow" cx="0.3" cy="0.22" r="0.85">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.22"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <!-- 全幅圆角底图：在浅色/深色系统背景上都保持高对比 -->
+  <rect x="0" y="0" width="512" height="512" rx="112" fill="url(#apicraft-bg)"/>
+  <rect x="0" y="0" width="512" height="512" rx="112" fill="url(#apicraft-glow)"/>
+  <rect x="2" y="2" width="508" height="508" rx="110" fill="none" stroke="#ffffff" stroke-opacity="0.14" stroke-width="4"/>
+  <!-- 代码花括号 { }：带中腰尖角，构成 API 的语义框架 -->
+  <g fill="none" stroke="#ddd6fe" stroke-opacity="0.9" stroke-width="24" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M112 152 C86 152 82 166 82 192 L82 230 C82 246 76 254 62 256 C76 258 82 266 82 282 L82 320 C82 346 86 360 112 360"/>
+    <path d="M400 152 C426 152 430 166 430 192 L430 230 C430 246 436 254 450 256 C436 258 430 266 430 282 L430 320 C430 346 426 360 400 360"/>
+  </g>
+  <!-- 发射尾迹：位于机尾后方，不与括号相交 -->
+  <g fill="none" stroke="#ffffff" stroke-linecap="round">
+    <path d="M199 280 L173 295" stroke-width="15" stroke-opacity="0.72"/>
+    <path d="M157 303 L134 315" stroke-width="11" stroke-opacity="0.42"/>
+  </g>
+  <!-- 纸飞机：双翼折面 + 折痕，向右上发射 -->
+  <g transform="translate(256 250) rotate(-28) scale(0.82)">
+    <path d="M158 0 L-132 -118 L-54 0 Z" fill="#ffffff"/>
+    <path d="M158 0 L-54 0 L-132 118 Z" fill="#c7d2fe"/>
+    <path d="M158 0 L-54 0" fill="none" stroke="#a5b4fc" stroke-width="3" stroke-opacity="0.7"/>
+  </g>
+</svg>

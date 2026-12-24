@@ -1,0 +1,50 @@
+[package]
+name = "apicraft"
+version = "0.0.1"
+edition = "2024"
+description = "A modern HTTP client for API testing and debugging, built on Rune, anomaly-rune-ui, tokio and hyper."
+authors = ["zzzdong <kuwater@163.com>"]
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/zzzdong/apicraft"
+keywords = ["http", "client", "api", "testing", "debugging", "rune", "gui"]
+categories = ["development-tools::http-client", "gui"]
+
+[dependencies]
+anomaly-rune-ui = { git = "https://github.com/anomalyco/anomaly-rune-ui", rev = "c173ff532bf40f114d5deabdd90ddb261b7c2934" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75", default-features = true, features = ["native-file-dialog"] }
+rune-headless = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75" }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75", default-features = false, features = ["extra-widgets"] }
+rune-psychoscript = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75" }
+rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "io-util", "sync", "macros"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+hyper = { version = "1", features = ["client", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "http2", "tokio"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "native-tokio", "ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
+http = "1.6"
+http-body = "1.1"
+http-body-util = "0.1"
+bytes = "1.12"
+tower-service = "0.3"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+debug = false
+codegen-units = 1
+panic = "abort"
+
+[profile.release.package."*"]
+debug = false
+
+[build-dependencies]
+embed-resource = "3"
