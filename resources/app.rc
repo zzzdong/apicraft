@@ -1,4 +1,4 @@
-IDI_APPICON ICON "d:\code\rust\apicraft\assets\icons\api-launch.ico"
+IDI_APPICON ICON "D:\code\rust\apicraft\assets\icons\api-launch.ico"
 
 1 VERSIONINFO
 FILEVERSION 0,0,1,0

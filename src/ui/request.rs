@@ -4,14 +4,15 @@ use anomaly_rune_ui::surface;
 use anomaly_rune_ui::{
     Button, ButtonTone, Paint, Picker, PickerStyle, SettingsRow, SurfaceLevel, caption,
 };
-use rune::{Align, Color, El, ScrollSpec, TextEdit, Tx, col, el, row, text, text_input};
-use rune_kit::{IconButtonVariant, TextArea, TextInput};
+use rune::{Color, El, FileDialogOptions, ScrollSpec, TextEdit, Tx, col, el, row, text};
+use rune_kit::{CodeEditor, IconButtonVariant, TextArea, TextInput};
 use rune_theme_opencode::icons;
 
 use crate::state::{
     ApiKeyLocation, AuthType, BodyType, HeaderRow, MethodChoice, PostmanState, RequestTab,
 };
 use crate::ui::{REQUEST_PANEL_H, hairline, icon_btn, method_color};
+use anomaly_rune_ui::PickerState;
 
 pub(crate) fn request_tab_strip(s: &PostmanState, p: Paint) -> El {
     let tabs: Vec<El> = s
@@ -299,7 +300,7 @@ pub(crate) fn params_panel(s: &PostmanState, p: Paint) -> El {
         .child(el().key("param-remove-spacer").w(24.0));
 
     let rows: Vec<El> = draft
-        .params
+        .query_params
         .iter()
         .enumerate()
         .map(|(index, param)| {
@@ -308,7 +309,7 @@ pub(crate) fn params_panel(s: &PostmanState, p: Paint) -> El {
                 .label("Parameter name")
                 .width(Some(240.0))
                 .on_edit(move |s: &mut PostmanState| {
-                    &mut s.active_draft_mut().expect("draft").params[index].name
+                    &mut s.active_draft_mut().expect("draft").query_params[index].name
                 })
                 .build(p.k)
                 .key(format!("param-name-{index}"));
@@ -317,7 +318,7 @@ pub(crate) fn params_panel(s: &PostmanState, p: Paint) -> El {
                 .label("Parameter value")
                 .width(None)
                 .on_edit(move |s: &mut PostmanState| {
-                    &mut s.active_draft_mut().expect("draft").params[index].value
+                    &mut s.active_draft_mut().expect("draft").query_params[index].value
                 })
                 .build(p.k)
                 .key(format!("param-value-{index}"));
@@ -328,7 +329,7 @@ pub(crate) fn params_panel(s: &PostmanState, p: Paint) -> El {
             )
             .on_press(move |s: &mut PostmanState, _: &mut Tx| {
                 if let Some(draft) = s.active_draft_mut() {
-                    draft.remove_param(index);
+                    draft.remove_query_param(index);
                 }
             })
             .build(p.k)
@@ -375,7 +376,7 @@ pub(crate) fn params_panel(s: &PostmanState, p: Paint) -> El {
     let add = icon_btn(&icons::PLUS, "Add parameter", IconButtonVariant::GhostMuted)
         .on_press(|s: &mut PostmanState, _: &mut Tx| {
             if let Some(draft) = s.active_draft_mut() {
-                draft.add_param();
+                draft.add_query_param();
             }
         })
         .build(p.k)
@@ -468,6 +469,7 @@ pub(crate) fn body_panel(s: &PostmanState, p: Paint, layer: &mut Vec<El>) -> El 
                 .key("add-body-kv"),
         );
         // Key/Value grid, shared with params storage.
+        let is_multipart = draft.body_type == BodyType::MultipartForm;
         let rows: Vec<El> = draft
             .params
             .iter()
@@ -476,21 +478,117 @@ pub(crate) fn body_panel(s: &PostmanState, p: Paint, layer: &mut Vec<El>) -> El 
                 let name = TextInput::new(&param.name)
                     .placeholder("Key")
                     .label("Key")
-                    .width(Some(240.0))
+                    .width(Some(200.0))
                     .on_edit(move |s: &mut PostmanState| {
                         &mut s.active_draft_mut().expect("draft").params[index].name
                     })
                     .build(p.k)
                     .key(format!("body-kv-name-{index}"));
-                let value = TextInput::new(&param.value)
-                    .placeholder("Value")
-                    .label("Value")
-                    .width(None)
-                    .on_edit(move |s: &mut PostmanState| {
-                        &mut s.active_draft_mut().expect("draft").params[index].value
+
+                let value_control: El = if is_multipart && param.is_file {
+                    // File upload mode: show file path + browse button + switch back to text.
+                    let display_name: String = param
+                        .file_name
+                        .as_deref()
+                        .filter(|n| !n.is_empty())
+                        .map(|s| s.to_owned())
+                        .or_else(|| {
+                            param
+                                .file_path
+                                .as_deref()
+                                .and_then(|p| p.file_name())
+                                .map(|n| n.to_string_lossy().into_owned())
+                        })
+                        .unwrap_or_else(|| "(no file selected)".to_owned());
+                    let file_label = text(display_name)
+                        .key(format!("body-kv-file-name-{index}"))
+                        .font(p.meta())
+                        .color(p.text())
+                        .shrink()
+                        .truncate();
+                    let browse = icon_btn(
+                        &icons::OPEN_FILE,
+                        "Select file",
+                        IconButtonVariant::GhostMuted,
+                    )
+                    .on_press(move |_s: &mut PostmanState, tx: &mut Tx| {
+                        let options = FileDialogOptions {
+                            title: "Select file to upload".to_owned(),
+                            ..FileDialogOptions::default()
+                        };
+                        tx.open_file(options, move |s: &mut PostmanState, result, _tx| {
+                            if let Ok(Some(path)) = result
+                                && let Some(draft) = s.active_draft_mut()
+                                && let Some(param) = draft.params.get_mut(index)
+                            {
+                                param.is_file = true;
+                                param.file_path = Some(path.clone());
+                                param.file_name = Some(
+                                    path.file_name()
+                                        .unwrap_or_default()
+                                        .to_string_lossy()
+                                        .to_string(),
+                                );
+                            }
+                        });
                     })
                     .build(p.k)
-                    .key(format!("body-kv-value-{index}"));
+                    .key(format!("body-kv-browse-{index}"));
+                    let toggle_text = icon_btn(
+                        &icons::PENCIL_LINE,
+                        "Switch to text mode",
+                        IconButtonVariant::GhostMuted,
+                    )
+                    .on_press(move |s: &mut PostmanState, _: &mut Tx| {
+                        if let Some(draft) = s.active_draft_mut()
+                            && let Some(param) = draft.params.get_mut(index)
+                        {
+                            param.is_file = false;
+                        }
+                    })
+                    .build(p.k)
+                    .key(format!("body-kv-toggle-text-{index}"));
+                    row()
+                        .key(format!("body-kv-value-file-{index}"))
+                        .w_full()
+                        .gap(8.0)
+                        .center_y()
+                        .child(file_label)
+                        .child(browse)
+                        .child(toggle_text)
+                } else {
+                    let mut value = TextInput::new(&param.value)
+                        .placeholder("Value")
+                        .label("Value")
+                        .width(None)
+                        .on_edit(move |s: &mut PostmanState| {
+                            &mut s.active_draft_mut().expect("draft").params[index].value
+                        });
+
+                    // For multipart, attach the file-mode toggle inside the field's trailing
+                    // slot: a sibling after a `width(None)` (100%) TextInput gets pushed out.
+                    if is_multipart {
+                        let toggle_file = icon_btn(
+                            &icons::FILE_DOCUMENT,
+                            "Switch to file mode",
+                            IconButtonVariant::GhostMuted,
+                        )
+                        .on_press(move |s: &mut PostmanState, _: &mut Tx| {
+                            if let Some(draft) = s.active_draft_mut()
+                                && let Some(param) = draft.params.get_mut(index)
+                            {
+                                param.is_file = true;
+                                param.value = TextEdit::new("");
+                            }
+                        })
+                        .build(p.k)
+                        .key(format!("body-kv-toggle-file-{index}"));
+                        value = value.trailing(toggle_file);
+                    }
+
+                    value.build(p.k).key(format!("body-kv-value-{index}"))
+                };
+
                 let remove = icon_btn(&icons::TRASH, "Remove item", IconButtonVariant::GhostDanger)
                     .on_press(move |s: &mut PostmanState, _: &mut Tx| {
                         if let Some(draft) = s.active_draft_mut() {
@@ -513,7 +611,7 @@ pub(crate) fn body_panel(s: &PostmanState, p: Paint, layer: &mut Vec<El>) -> El 
                             .grow(1.0)
                             .min_w(0.0)
                             .shrink()
-                            .child(value),
+                            .child(value_control),
                     )
                     .child(remove)
             })
@@ -587,77 +685,32 @@ pub(crate) fn body_panel(s: &PostmanState, p: Paint, layer: &mut Vec<El>) -> El 
             .key("clear-body"),
         );
 
-        let style = p.mono();
-        let line_h = style.line_px();
-        let gutter_w = 42.0;
-        let line_count = body_text.split('\n').count().max(1);
-        let gutter: Vec<El> = (1..=line_count)
-            .map(|n| {
-                row()
-                    .key(format!("body-line-{n}"))
-                    .w(gutter_w)
-                    .h(line_h)
-                    .center_y()
-                    .child(
-                        text(n.to_string())
-                            .key(format!("body-line-no-{n}"))
-                            .w(gutter_w)
-                            .pr(10.0)
-                            .font(style)
-                            .color(p.muted().alpha(0.75))
-                            .align(Align::End),
-                    )
-            })
-            .collect();
-        let mut spans = Vec::new();
-        let mut offset = 0usize;
-        for line in body_text.split('\n') {
-            for mut span in crate::ui::response::json_line_spans(line.trim_end_matches('\r'), p) {
-                span.start += offset as u32;
-                span.end += offset as u32;
-                spans.push(span);
-            }
-            offset += line.len() + 1;
-        }
-        let code = text_input(&draft.body, p.mono())
+        let language = match draft.body_type {
+            BodyType::Json => Some("json"),
+            BodyType::RawText => crate::ui::response::detect_body_language(body_text),
+            _ => None,
+        };
+        let mut editor = CodeEditor::new(&draft.body)
+            .plain()
+            .wrap(true)
+            .internal_scroll(false)
+            .padding(12.0, 6.0)
             .key("request-body")
-            .pl(12.0)
-            .grow(1.0)
-            .min_w(0.0)
-            .spans(spans)
-            .no_wrap_range(0..body_text.len())
+            .label("Request body")
             .on_edit(|s: &mut PostmanState| &mut s.active_draft_mut().expect("draft").body)
             .on_submit(|s: &mut PostmanState, tx: &mut Tx| s.send_active(tx));
-        let line_row = row()
-            .key("body-editor-row")
-            .w_full()
-            .gap(0.0)
-            .child(
-                col()
-                    .key("body-gutter")
-                    .w(gutter_w)
-                    .shrink()
-                    .gap(0.0)
-                    .children(gutter),
-            )
-            .child(
-                el().key("body-gutter-divider")
-                    .w(1.0)
-                    .h_full()
-                    .fill(crate::ui::response::hairline_ink(p))
-                    .a11y_hidden(),
-            )
-            .child(code);
+        if let Some(lang) = language {
+            editor = editor.language(lang);
+        }
         col()
             .key("body-editor-viewport")
             .w_full()
             .grow(1.0)
             .min_h(0.0)
-            .py(6.0)
             .scroll(ScrollSpec {
                 stick_bottom: false,
             })
-            .child(line_row)
+            .child(editor.build(p.k))
     };
 
     let subheader = row()
@@ -702,10 +755,11 @@ pub(crate) fn script_panel(s: &PostmanState, p: Paint) -> El {
         })
         .build(p);
 
-    let script = TextArea::new(&draft.script)
-        .rows(4)
-        .width(None)
-        .return_inserts_newline(true)
+    let script = CodeEditor::new(&draft.script)
+        .language("javascript")
+        .height(92.0)
+        .padding(10.0, 4.0)
+        .scroll_bar(true)
         .label("Pre-request script")
         .placeholder("setHeader(\"X-Client\", \"apicraft\");\nsetQuery(\"source\", \"rune\");")
         .on_edit(|s: &mut PostmanState| &mut s.active_draft_mut().expect("draft").script)
@@ -815,12 +869,21 @@ pub(crate) fn auth_panel(s: &PostmanState, p: Paint, layer: &mut Vec<El>) -> El 
     let basic = col()
         .key("auth-basic")
         .w_full()
-        .gap(8.0)
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(6.0)
         .px(12.0)
-        .py(12.0)
+        .py(10.0)
+        .child(
+            text("Username")
+                .key("auth-username-label")
+                .font(p.meta())
+                .color(p.muted()),
+        )
         .child(
             TextInput::new(&draft.auth.username)
                 .label("Username")
+                .placeholder("Username")
                 .width(None)
                 .on_edit(move |s: &mut PostmanState| {
                     &mut s.active_draft_mut().expect("draft").auth.username
@@ -829,8 +892,15 @@ pub(crate) fn auth_panel(s: &PostmanState, p: Paint, layer: &mut Vec<El>) -> El 
                 .key("auth-username"),
         )
         .child(
+            text("Password")
+                .key("auth-password-label")
+                .font(p.meta())
+                .color(p.muted()),
+        )
+        .child(
             TextInput::new(&draft.auth.password)
                 .label("Password")
+                .placeholder("Password")
                 .width(None)
                 .on_edit(move |s: &mut PostmanState| {
                     &mut s.active_draft_mut().expect("draft").auth.password
@@ -843,9 +913,17 @@ pub(crate) fn auth_panel(s: &PostmanState, p: Paint, layer: &mut Vec<El>) -> El 
     let bearer = col()
         .key("auth-bearer")
         .w_full()
-        .gap(8.0)
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(6.0)
         .px(12.0)
-        .py(12.0)
+        .py(10.0)
+        .child(
+            text("Token")
+                .key("auth-token-label")
+                .font(p.meta())
+                .color(p.muted()),
+        )
         .child(
             TextInput::new(&draft.auth.token)
                 .label("Token")
@@ -870,12 +948,12 @@ pub(crate) fn auth_panel(s: &PostmanState, p: Paint, layer: &mut Vec<El>) -> El 
             ApiKeyLocation::Header => "header",
             ApiKeyLocation::Query => "query",
         }),
-        &draft.auth_picker,
+        &draft.auth_key_location_picker,
         |s: &mut PostmanState| {
             &mut s
                 .active_draft_mut()
                 .expect("active request draft")
-                .auth_picker
+                .auth_key_location_picker
         },
     )
     .style(PickerStyle::Field)
@@ -895,9 +973,17 @@ pub(crate) fn auth_panel(s: &PostmanState, p: Paint, layer: &mut Vec<El>) -> El 
     let api_key = col()
         .key("auth-api-key")
         .w_full()
-        .gap(8.0)
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(6.0)
         .px(12.0)
-        .py(12.0)
+        .py(10.0)
+        .child(
+            text("Key")
+                .key("auth-api-key-name-label")
+                .font(p.meta())
+                .color(p.muted()),
+        )
         .child(
             TextInput::new(&draft.auth.api_key)
                 .label("Key")
@@ -910,8 +996,15 @@ pub(crate) fn auth_panel(s: &PostmanState, p: Paint, layer: &mut Vec<El>) -> El 
                 .key("auth-api-key-name"),
         )
         .child(
+            text("Value")
+                .key("auth-api-key-value-label")
+                .font(p.meta())
+                .color(p.muted()),
+        )
+        .child(
             TextInput::new(&draft.auth.api_key_value)
                 .label("Value")
+                .placeholder("API key value")
                 .width(None)
                 .on_edit(move |s: &mut PostmanState| {
                     &mut s.active_draft_mut().expect("draft").auth.api_key_value
@@ -931,7 +1024,7 @@ pub(crate) fn auth_panel(s: &PostmanState, p: Paint, layer: &mut Vec<El>) -> El 
         AuthType::None => col()
             .key("auth-none")
             .w_full()
-            .h(REQUEST_PANEL_H)
+            .grow(1.0)
             .min_h(0.0)
             .px(12.0)
             .py(12.0)
@@ -944,6 +1037,7 @@ pub(crate) fn auth_panel(s: &PostmanState, p: Paint, layer: &mut Vec<El>) -> El 
         AuthType::BasicAuth => basic,
         AuthType::BearerToken => bearer,
         AuthType::ApiKey => api_key,
+        AuthType::DigestAuth => basic,
     };
 
     let panel = col()
@@ -971,9 +1065,14 @@ pub(crate) fn request_tab(tab: RequestTab, active: bool, p: Paint) -> El {
         .gap(0.0)
         .radius(p.m.radii.sm)
         .continuous_corners()
-        .child(text(tab.label()).key("label").font(font).color(ink))
         .child(
-            el().key("underline")
+            text(tab.label())
+                .key(format!("{}-label", tab.key()))
+                .font(font)
+                .color(ink),
+        )
+        .child(
+            el().key(format!("{}-underline", tab.key()))
                 .mt(5.0)
                 .w_full()
                 .h(2.0)
@@ -1024,10 +1123,11 @@ pub(crate) fn request_tabs(s: &PostmanState, p: Paint) -> El {
                 .build(p.k)
                 .key("add-param")
         }
-        RequestTab::Body => caption(p, "Plain text · POST / PUT / PATCH"),
-        RequestTab::Script => caption(p, "rune-psychoscript · 250 ms · 64 MB"),
-        RequestTab::Auth => caption(p, "Basic Auth · Bearer Token · API Key"),
-        RequestTab::Tests => caption(p, "Tests · pm.test API"),
+        RequestTab::Body => caption(p, "JSON · Form · Raw text"),
+        RequestTab::Script => caption(p, "rune-psychoscript · 250 ms · 64 MiB"),
+        RequestTab::Auth => caption(p, "Basic Auth · Bearer Token · API Key · Digest Auth"),
+        RequestTab::Tests => caption(p, "Assertions · pm.assert API"),
+        RequestTab::Variables => caption(p, "Response Variables"),
     };
     row()
         .key("request-tabs")
@@ -1039,7 +1139,7 @@ pub(crate) fn request_tabs(s: &PostmanState, p: Paint) -> El {
         .child(trailing)
 }
 
-/// Tests tab: write and run post-response test assertions using a pm.test API.
+/// Tests tab: write and run post-response test assertions using `pm.assert`.
 pub(crate) fn tests_panel(s: &PostmanState, p: Paint) -> El {
     let draft = s.active_draft().expect("active request draft");
 
@@ -1051,12 +1151,13 @@ pub(crate) fn tests_panel(s: &PostmanState, p: Paint) -> El {
         })
         .build(p);
 
-    let tests = TextArea::new(&draft.tests)
-        .rows(8)
-        .width(None)
-        .return_inserts_newline(true)
+    let tests = CodeEditor::new(&draft.tests)
+        .language("javascript")
+        .height(148.0)
+        .padding(10.0, 4.0)
+        .scroll_bar(true)
         .label("Test script")
-        .placeholder("pm.test(\"Status code is 200\", function () {\n  pm.response.to.have.status(200);\n});")
+        .placeholder("pm.assert(pm_response_status_code == \"200\", \"Status code is 200\");")
         .on_edit(|s: &mut PostmanState| &mut s.active_draft_mut().expect("draft").tests)
         .build(p.k)
         .key("tests");
@@ -1075,6 +1176,168 @@ pub(crate) fn tests_panel(s: &PostmanState, p: Paint) -> El {
     surface::apply(content, p, SurfaceLevel::Card, p.m.radii.lg)
 }
 
+pub(crate) fn variables_panel(s: &PostmanState, p: Paint, layer: &mut Vec<El>) -> El {
+    let draft = s.active_draft().expect("active request draft");
+
+    // Source picker options.
+    let source_options: Vec<anomaly_rune_ui::PickerOption> = vec![
+        anomaly_rune_ui::PickerOption::new("jsonpath", "JSON Path ($.a.b)"),
+        anomaly_rune_ui::PickerOption::new("regex", "Regular Expression"),
+        anomaly_rune_ui::PickerOption::new("header", "Response Header"),
+    ];
+
+    let rows: Vec<El> = (0..draft.response_variables.len())
+        .map(|index| {
+            let name_input = TextInput::new(&draft.response_variables[index].name)
+                .placeholder("Variable name")
+                .label("Name")
+                .width(Some(180.0))
+                .on_edit(move |s: &mut PostmanState| match s.active_draft_mut() {
+                    Some(draft) => &mut draft.response_variables[index].name,
+                    _ => unreachable!("active draft must exist"),
+                })
+                .build(p.k)
+                .key(format!("var-name-{index}"));
+
+            let source_label = match draft.response_variables[index].source {
+                crate::state::ResponseVariableSource::JsonPath => "jsonpath",
+                crate::state::ResponseVariableSource::Regex => "regex",
+                crate::state::ResponseVariableSource::Header => "header",
+            };
+            let source_picker = Picker::new(
+                &format!("var-source-picker-{index}"),
+                &source_options,
+                Some(source_label),
+                &draft.variable_pickers[index],
+                move |s: &mut PostmanState| {
+                    &mut s
+                        .active_draft_mut()
+                        .expect("draft")
+                        .variable_pickers[index]
+                },
+            )
+            .style(PickerStyle::Field)
+            .width(150.0)
+            .on_choose(move |s: &mut PostmanState, id, _: &mut Tx| {
+                if let Some(draft) = s.active_draft_mut() {
+                    draft.response_variables[index].source = match id {
+                        "regex" => crate::state::ResponseVariableSource::Regex,
+                        "header" => crate::state::ResponseVariableSource::Header,
+                        _ => crate::state::ResponseVariableSource::JsonPath,
+                    };
+                }
+            })
+            .build(p, layer)
+            .key(format!("var-source-{index}"));
+
+            let expression_input = TextInput::new(
+                &draft.response_variables[index].expression,
+            )
+            .placeholder("Expression")
+            .label("Expression")
+            .width(None)
+            .on_edit(move |s: &mut PostmanState| match s.active_draft_mut() {
+                Some(draft) => &mut draft.response_variables[index].expression,
+                _ => unreachable!("active draft must exist"),
+            })
+            .build(p.k)
+            .key(format!("var-expression-{index}"));
+
+            let remove = icon_btn(&icons::TRASH, "Remove variable", IconButtonVariant::GhostDanger)
+                .on_press(move |s: &mut PostmanState, _: &mut Tx| {
+                    if let Some(draft) = s.active_draft_mut() {
+                        draft.response_variables.remove(index);
+                        draft.variable_pickers.remove(index);
+                    }
+                })
+                .build(p.k)
+                .key(format!("var-remove-{index}"));
+
+            row()
+                .key(format!("var-row-{index}"))
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(name_input)
+                .child(source_picker)
+                .child(
+                    col()
+                        .key(format!("var-expression-wrap-{index}"))
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .shrink()
+                        .child(expression_input),
+                )
+                .child(remove)
+        })
+        .collect();
+
+    let add = icon_btn(
+        &icons::PLUS,
+        "Add variable",
+        IconButtonVariant::GhostMuted,
+    )
+    .on_press(move |s: &mut PostmanState, _: &mut Tx| {
+        if let Some(draft) = s.active_draft_mut() {
+            draft.response_variables.push(crate::state::ResponseVariable::new(
+                String::new(),
+                crate::state::ResponseVariableSource::JsonPath,
+                String::new(),
+            ));
+            draft.variable_pickers.push(PickerState::new());
+        }
+    })
+    .build(p.k)
+    .key("add-variable");
+
+    let list = col()
+        .key("variables-list")
+        .w_full()
+        .gap(4.0)
+        .pb(6.0)
+        .children(rows);
+    let viewport = col()
+        .key("variables-viewport")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(list);
+    let area = rune_kit::scroll_bar(p.k, "variables-area", "variables-viewport", viewport)
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0);
+
+    let content = col()
+        .key("variables-panel")
+        .w_full()
+        .h(REQUEST_PANEL_H)
+        .min_h(0.0)
+        .gap(8.0)
+        .px(12.0)
+        .pt(8.0)
+        .child(
+            row()
+                .key("variables-toolbar")
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text("Extract values from responses for reuse in subsequent requests")
+                        .key("variables-hint")
+                        .font(p.description())
+                        .color(p.muted()),
+                )
+                .child(el().key("variables-spacer").grow(1.0))
+                .child(add),
+        )
+        .child(area);
+
+    surface::apply(content, p, SurfaceLevel::Card, p.m.radii.lg)
+}
+
 pub(crate) fn request_tab_panel(s: &PostmanState, p: Paint, layer: &mut Vec<El>) -> El {
     match s.active_draft().expect("active request draft").active_tab {
         RequestTab::Headers => headers_panel(s, p),
@@ -1083,5 +1346,6 @@ pub(crate) fn request_tab_panel(s: &PostmanState, p: Paint, layer: &mut Vec<El>)
         RequestTab::Script => script_panel(s, p),
         RequestTab::Auth => auth_panel(s, p, layer),
         RequestTab::Tests => tests_panel(s, p),
+        RequestTab::Variables => variables_panel(s, p, layer),
     }
 }

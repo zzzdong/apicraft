@@ -21,6 +21,51 @@ use crate::state::{
 
 static RESPONSE_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// Maximum number of automatic redirect hops before returning the 3xx response as-is.
+const MAX_REDIRECTS: usize = 10;
+
+fn is_redirect(status: u16) -> bool {
+    matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
+/// Resolves a `Location` header value against the base request URI. Absolute URIs are used as-is;
+/// path-absolute and relative references are resolved against the base scheme, host and path.
+fn resolve_redirect_location(base: &http::Uri, location: &str) -> Option<http::Uri> {
+    let location = location.trim();
+    if location.is_empty() {
+        return None;
+    }
+    if location.starts_with("http://") || location.starts_with("https://") {
+        return location.parse::<http::Uri>().ok();
+    }
+    let scheme = base.scheme_str()?;
+    let host = base.host()?;
+    let authority = match base.port_u16() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_owned(),
+    };
+    let path = if let Some(rest) = location.strip_prefix("//") {
+        // Scheme-relative reference: //host/path
+        let (auth, path) = rest.split_once('/').unwrap_or((rest, ""));
+        if auth.is_empty() {
+            return None;
+        }
+        return format!("{scheme}://{auth}/{path}").parse::<http::Uri>().ok();
+    } else if location.starts_with('/') {
+        location.to_owned()
+    } else {
+        // Relative reference: resolve against the directory of the base path.
+        let mut dir = base.path();
+        if let Some(slash) = dir.rfind('/') {
+            dir = &dir[..=slash];
+        } else {
+            dir = "/";
+        }
+        format!("{dir}{location}")
+    };
+    format!("{scheme}://{authority}{path}").parse::<http::Uri>().ok()
+}
+
 /// Runs one request inside the shared tokio runtime; cancels cleanly on `cancel` or timeout.
 pub(crate) fn execute_http(
     method: http::Method,
@@ -32,37 +77,81 @@ pub(crate) fn execute_http(
 ) -> Result<ResponseView, String> {
     crate::net::runtime().block_on(async move {
         let start = std::time::Instant::now();
-        let uri: http::Uri = url
-            .parse()
-            .map_err(|err| format!("Invalid request URL '{url}': {err}"))?;
-        if !matches!(uri.scheme(), Some(s) if s == &http::uri::Scheme::HTTP || s == &http::uri::Scheme::HTTPS)
-            || uri.host().is_none()
-        {
-            return Err("Only http:// and https:// URLs are supported.".to_owned());
-        }
-
-        let mut builder = http::Request::builder().method(method).uri(uri);
-        for (name, value) in headers {
-            builder = builder.header(
-                http::header::HeaderName::try_from(name.as_str())
-                    .map_err(|err| format!("Invalid header name '{name}': {err}"))?,
-                http::header::HeaderValue::from_str(&value)
-                    .map_err(|err| format!("Invalid header value for '{name}': {err}"))?,
-            );
-        }
-        let request = builder
-            .body(Full::new(Bytes::from(body)))
-            .map_err(|err| format!("Invalid request: {err}"))?;
+        let mut method = method;
+        let mut url = url;
+        let mut headers = headers;
+        let mut body = body;
 
         let client = crate::net::client::build_client(&settings)?;
         let deadline = tokio::time::Instant::now() + settings.request_timeout();
-        let response = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err("Request cancelled".to_owned()),
-            result = tokio::time::timeout_at(deadline, client.request(request)) => {
-                result.map_err(|_| "Request timed out".to_owned())?
-                    .map_err(|err| format!("HTTP request failed: {err}"))?
+
+        let mut followed = 0usize;
+        let response = loop {
+            let uri: http::Uri = url
+                .parse()
+                .map_err(|err| format!("Invalid request URL '{url}': {err}"))?;
+            if !matches!(uri.scheme(), Some(s) if s == &http::uri::Scheme::HTTP || s == &http::uri::Scheme::HTTPS)
+                || uri.host().is_none()
+            {
+                return Err("Only http:// and https:// URLs are supported.".to_owned());
             }
+
+            let mut builder = http::Request::builder().method(method.clone()).uri(uri.clone());
+            for (name, value) in &headers {
+                builder = builder.header(
+                    http::header::HeaderName::try_from(name.as_str())
+                        .map_err(|err| format!("Invalid header name '{name}': {err}"))?,
+                    http::header::HeaderValue::from_str(value)
+                        .map_err(|err| format!("Invalid header value for '{name}': {err}"))?,
+                );
+            }
+            let request = builder
+                .body(Full::new(Bytes::from(body.clone())))
+                .map_err(|err| format!("Invalid request: {err}"))?;
+
+            let response = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err("Request cancelled".to_owned()),
+                result = tokio::time::timeout_at(deadline, client.request(request)) => {
+                    result.map_err(|_| "Request timed out".to_owned())?
+                        .map_err(|err| format!("HTTP request failed: {err}"))?
+                }
+            };
+
+            let status = response.status();
+            let should_redirect = settings.follow_redirects
+                && is_redirect(status.as_u16())
+                && followed < MAX_REDIRECTS;
+            if should_redirect {
+                followed += 1;
+                let location = response
+                    .headers()
+                    .get("location")
+                    .and_then(|value| value.to_str().ok());
+                let Some(next_uri) = location.and_then(|loc| resolve_redirect_location(&uri, loc)) else {
+                    break response;
+                };
+                // RFC 7231 §6.4: 301/302/303 switch to GET and drop the body;
+                // 307/308 preserve the method and body. Never leak credentials across origins.
+                let status_code = status.as_u16();
+                let same_origin = uri.host() == next_uri.host()
+                    && uri.port_u16() == next_uri.port_u16()
+                    && uri.scheme() == next_uri.scheme();
+                if (301..=303).contains(&status_code) {
+                    method = http::Method::GET;
+                    body = String::new();
+                    headers.retain(|(name, _)| !name.eq_ignore_ascii_case("content-type"));
+                }
+                if !same_origin {
+                    headers.retain(|(name, _)| {
+                        !name.eq_ignore_ascii_case("authorization")
+                            && !name.eq_ignore_ascii_case("cookie")
+                    });
+                }
+                url = next_uri.to_string();
+                continue;
+            }
+            break response;
         };
 
         let status = response.status().as_u16();
@@ -338,7 +427,9 @@ pub(crate) fn run_post_response_script(
                 });
                 Ok(Val::UNDEFINED)
             });
-            ctx.set_global("pm", pm_assert);
+            let pm_obj = ctx.new_object(1);
+            ctx.obj_set_str(pm_obj, "assert", pm_assert);
+            ctx.set_global("pm", pm_obj);
             Ok(())
         });
 
@@ -371,7 +462,15 @@ pub(crate) fn run_post_response_script(
             }];
         }
     };
-    let _ = script.eval_fn(&run, &[]);
+    if let Err(error) = script.eval_fn(&run, &[]) {
+        test_results
+            .borrow_mut()
+            .push(crate::state::draft::TestResult {
+                name: "test script error".to_owned(),
+                passed: false,
+                error: Some(error.message),
+            });
+    }
 
     test_results.borrow().clone()
 }
@@ -471,4 +570,27 @@ pub(crate) fn encode_query_component(value: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::run_post_response_script;
+
+    #[test]
+    fn default_test_script_asserts_status_code() {
+        let results = run_post_response_script(
+            "pm.assert(pm_response_status_code == \"200\", \"Status code is 200\");\n",
+            200,
+            "OK",
+            "{}",
+            &[("content-type".to_owned(), "application/json".to_owned())],
+        );
+        assert_eq!(
+            results.len(),
+            1,
+            "default example produces one result: {results:?}"
+        );
+        assert!(results[0].passed, "default example passes: {results:?}");
+        assert_eq!(results[0].name, "Status code is 200");
+    }
 }

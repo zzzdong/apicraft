@@ -1,8 +1,27 @@
 //! Recursive collection tree and its traversal helpers.
 
+use anomaly_rune_ui::PickerState;
 use rune::{TextEdit, Waker};
 
 use crate::state::{KvRow, RequestDraft};
+
+/// Drag payload carried between collection tree items during drag-and-drop reordering.
+#[derive(Clone, Debug)]
+pub enum DragItem {
+    Request(u64),
+    Folder(u64),
+}
+
+/// Drop target for a dragged collection tree item.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DragTarget {
+    /// Drop onto a folder: move the item into that folder.
+    IntoFolder(u64),
+    /// Drop before a sibling: move to the same parent, just before that sibling.
+    Before(u64),
+    /// Drop on the empty tree area: move to the root level.
+    Root,
+}
 
 pub enum TreeNode {
     Folder {
@@ -113,6 +132,35 @@ pub(crate) fn insert_node(
     }
 }
 
+/// Inserts `node` immediately before the node with `target` id, at the same nesting level.
+pub(crate) fn insert_node_before(
+    nodes: &mut Vec<TreeNode>,
+    target: u64,
+    mut node: TreeNode,
+) -> Result<(), TreeNode> {
+    for index in 0..nodes.len() {
+        if nodes[index].id() == target {
+            nodes.insert(index, node);
+            return Ok(());
+        }
+        if let TreeNode::Folder { children, .. } = &mut nodes[index] {
+            match insert_node_before(children, target, node) {
+                Ok(()) => return Ok(()),
+                Err(returned) => node = returned,
+            }
+        }
+    }
+    Err(node)
+}
+
+/// Returns true when `descendant` is nested inside the folder `ancestor` (directly or transitively).
+pub(crate) fn is_descendant(nodes: &[TreeNode], ancestor: u64, descendant: u64) -> bool {
+    let Some(TreeNode::Folder { children, .. }) = find_node(nodes, ancestor) else {
+        return false;
+    };
+    find_node(children, descendant).is_some()
+}
+
 pub(crate) fn remove_node(nodes: &mut Vec<TreeNode>, id: u64) -> Option<TreeNode> {
     for index in 0..nodes.len() {
         if nodes[index].id() == id {
@@ -204,11 +252,12 @@ pub(crate) fn clone_tree_node(
                 .iter()
                 .map(|row| KvRow::new(row.name.text.as_str(), row.value.text.as_str()))
                 .collect();
-            copy.params = draft
-                .params
+            copy.query_params = draft
+                .query_params
                 .iter()
                 .map(|row| KvRow::new(row.name.text.as_str(), row.value.text.as_str()))
                 .collect();
+            copy.params = draft.params.clone();
             copy.body_type = draft.body_type;
             copy.description = TextEdit::new(draft.description.text.as_str());
             copy.tags = draft.tags.clone();
@@ -217,6 +266,12 @@ pub(crate) fn clone_tree_node(
             copy.script_enabled = draft.script_enabled;
             copy.script = TextEdit::new(draft.script.text.as_str());
             copy.script_output = TextEdit::new(draft.script_output.text.as_str());
+            copy.tests_enabled = draft.tests_enabled;
+            copy.tests = TextEdit::new(draft.tests.text.as_str());
+            copy.response_variables = draft.response_variables.clone();
+            copy.variable_pickers = (0..copy.response_variables.len())
+                .map(|_| PickerState::new())
+                .collect();
             TreeNode::Request {
                 id,
                 name: format!("{name} copy"),

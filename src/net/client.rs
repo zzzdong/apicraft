@@ -268,7 +268,17 @@ impl Service<Uri> for RoutingConnector {
 }
 
 pub(crate) fn build_client(settings: &AppSettings) -> Result<Client, String> {
-    let tls = crate::net::tls::client_config(settings.ignore_ssl_errors)?;
+    let cert_path = if settings.client_cert_path.is_empty() {
+        None
+    } else {
+        Some(std::path::Path::new(&settings.client_cert_path))
+    };
+    let key_path = if settings.client_key_path.is_empty() {
+        None
+    } else {
+        Some(std::path::Path::new(&settings.client_key_path))
+    };
+    let tls = crate::net::tls::client_config(settings.ignore_ssl_errors, cert_path, key_path)?;
     let resolver = Arc::new(DefaultServerNameResolver::default());
     let connector = HttpsConnector::new(
         RoutingConnector {

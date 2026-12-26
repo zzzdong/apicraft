@@ -222,7 +222,18 @@ pub fn generate(draft: &RequestDraft) -> String {
         parts.push("--data-raw".to_owned());
         parts.push(quote(&draft.body.text));
     }
-    parts.push(quote(&draft.url.text));
+    let query: Vec<(String, String)> = draft
+        .query_params
+        .iter()
+        .filter(|p| !p.name.text.trim().is_empty())
+        .map(|p| {
+            (
+                p.name.text.trim().to_owned(),
+                p.value.text.trim().to_owned(),
+            )
+        })
+        .collect();
+    parts.push(quote(&append_query(&draft.url.text, &query)));
     parts.join(" ")
 }
 

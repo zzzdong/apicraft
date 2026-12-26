@@ -3,7 +3,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use rune::Waker;
+use anomaly_rune_ui::PickerState;
+use rune::{TextEdit, Waker};
 use serde::{Deserialize, Serialize};
 
 use crate::state::{
@@ -17,6 +18,14 @@ const STATE_VERSION: u32 = 1;
 struct KvSnapshot {
     name: String,
     value: String,
+    #[serde(default)]
+    is_file: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    file_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    file_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    file_content_type: Option<String>,
 }
 
 impl KvSnapshot {
@@ -24,12 +33,32 @@ impl KvSnapshot {
         Self {
             name: row.name.text.clone(),
             value: row.value.text.clone(),
+            is_file: row.is_file,
+            file_path: row.file_path.as_ref().map(|p| p.to_string_lossy().to_string()),
+            file_name: row.file_name.clone(),
+            file_content_type: row.file_content_type.clone(),
         }
     }
 
     fn into_row(self) -> KvRow {
-        KvRow::new(self.name, self.value)
+        KvRow {
+            name: TextEdit::new(self.name),
+            value: TextEdit::new(self.value),
+            is_file: self.is_file,
+            file_path: self.file_path.map(PathBuf::from),
+            file_name: self.file_name,
+            file_content_type: self.file_content_type,
+        }
     }
+}
+
+#[derive(Serialize, Deserialize)]
+struct ResponseVariableSnapshot {
+    name: String,
+    #[serde(default)]
+    source: String,
+    #[serde(default)]
+    expression: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -40,6 +69,8 @@ struct RequestSnapshot {
     active_tab: String,
     headers: Vec<KvSnapshot>,
     body: String,
+    #[serde(default)]
+    query_params: Vec<KvSnapshot>,
     #[serde(default)]
     params: Vec<KvSnapshot>,
     #[serde(default)]
@@ -64,6 +95,12 @@ struct RequestSnapshot {
     auth_api_key_location: String,
     script_enabled: bool,
     script: String,
+    #[serde(default)]
+    tests_enabled: bool,
+    #[serde(default)]
+    tests: String,
+    #[serde(default)]
+    response_variables: Vec<ResponseVariableSnapshot>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -113,9 +150,15 @@ impl TreeNodeSnapshot {
                         RequestTab::Params => "params",
                         RequestTab::Auth => "auth",
                         RequestTab::Tests => "tests",
+                        RequestTab::Variables => "variables",
                     }
                     .to_owned(),
                     headers: draft.headers.iter().map(KvSnapshot::from_row).collect(),
+                    query_params: draft
+                        .query_params
+                        .iter()
+                        .map(KvSnapshot::from_row)
+                        .collect(),
                     params: draft.params.iter().map(KvSnapshot::from_row).collect(),
                     body_type: draft.body_type.id().to_owned(),
                     description: draft.description.text.clone(),
@@ -134,6 +177,22 @@ impl TreeNodeSnapshot {
                     body: draft.body.text.clone(),
                     script_enabled: draft.script_enabled,
                     script: draft.script.text.clone(),
+                    tests_enabled: draft.tests_enabled,
+                    tests: draft.tests.text.clone(),
+                    response_variables: draft
+                        .response_variables
+                        .iter()
+                        .map(|v| ResponseVariableSnapshot {
+                            name: v.name.text.clone(),
+                            source: match v.source {
+                                crate::state::ResponseVariableSource::JsonPath => "jsonpath",
+                                crate::state::ResponseVariableSource::Regex => "regex",
+                                crate::state::ResponseVariableSource::Header => "header",
+                            }
+                            .to_owned(),
+                            expression: v.expression.text.clone(),
+                        })
+                        .collect(),
                 }),
             },
         }
@@ -165,6 +224,7 @@ impl TreeNodeSnapshot {
             "params" => RequestTab::Params,
             "auth" => RequestTab::Auth,
             "tests" => RequestTab::Tests,
+            "variables" => RequestTab::Variables,
             _ => RequestTab::Headers,
         };
         draft.headers = snap
@@ -175,15 +235,44 @@ impl TreeNodeSnapshot {
         if draft.headers.is_empty() {
             draft.headers.push(HeaderRow::new("", ""));
         }
-        draft.params = snap
-            .params
-            .into_iter()
-            .map(KvSnapshot::into_row)
-            .collect::<Vec<HeaderRow>>();
-        if draft.params.is_empty() {
-            draft.params.push(HeaderRow::new("", ""));
-        }
         draft.body_type = BodyType::from_id(&snap.body_type);
+        let form_body = matches!(
+            draft.body_type,
+            BodyType::UrlEncoded | BodyType::MultipartForm
+        );
+        // Legacy state files shared `params` between the Params and Body KV tabs.
+        let migrate_legacy_query =
+            snap.query_params.is_empty() && !snap.params.is_empty() && !form_body;
+        draft.query_params = if migrate_legacy_query {
+            snap.params
+                .iter()
+                .cloned()
+                .map(KvSnapshot::into_row)
+                .collect()
+        } else {
+            let mut rows: Vec<HeaderRow> = snap
+                .query_params
+                .into_iter()
+                .map(KvSnapshot::into_row)
+                .collect();
+            if rows.is_empty() {
+                rows.push(HeaderRow::new("", ""));
+            }
+            rows
+        };
+        draft.params = if migrate_legacy_query {
+            vec![HeaderRow::new("", "")]
+        } else {
+            let mut rows: Vec<HeaderRow> = snap
+                .params
+                .into_iter()
+                .map(KvSnapshot::into_row)
+                .collect();
+            if rows.is_empty() {
+                rows.push(HeaderRow::new("", ""));
+            }
+            rows
+        };
         draft.description = rune::TextEdit::new(snap.description.clone());
         draft.tags = snap.tags.clone();
         draft.auth.auth_type = AuthType::from_id(&snap.auth_type);
@@ -199,6 +288,24 @@ impl TreeNodeSnapshot {
         draft.body = rune::TextEdit::new(snap.body);
         draft.script_enabled = snap.script_enabled;
         draft.script = rune::TextEdit::new(snap.script);
+        draft.tests_enabled = snap.tests_enabled;
+        draft.tests = rune::TextEdit::new(snap.tests);
+        draft.response_variables = snap
+            .response_variables
+            .into_iter()
+            .map(|v| crate::state::ResponseVariable::new(
+                v.name,
+                match v.source.as_str() {
+                    "regex" => crate::state::ResponseVariableSource::Regex,
+                    "header" => crate::state::ResponseVariableSource::Header,
+                    _ => crate::state::ResponseVariableSource::JsonPath,
+                },
+                v.expression,
+            ))
+            .collect();
+        draft.variable_pickers = (0..draft.response_variables.len())
+            .map(|_| PickerState::new())
+            .collect();
         Ok(TreeNode::Request {
             id: self.id,
             name: self.name,
@@ -368,24 +475,32 @@ impl PostmanState {
             ));
         }
         let waker = self.waker.clone();
+        let saved_workspace_id = file.active_workspace_id;
+        let saved_environment_id = file.active_environment_id;
         let mut next_id = 1_u64;
         let mut workspaces = Vec::new();
+        let mut workspace_ids = Vec::new();
+        let mut environment_ids = Vec::new();
         for snap in file.workspaces {
+            let old_workspace_id = snap.id;
             let mut ws = snap.into_workspace(waker.clone())?;
             ws.id = {
                 let id = next_id;
                 next_id += 1;
                 id
             };
+            workspace_ids.push((old_workspace_id, ws.id));
             for node in &mut ws.tree {
                 renumber_ids(node, &mut next_id);
             }
             for env in &mut ws.environments {
+                let old_env_id = env.id;
                 env.id = {
                     let id = next_id;
                     next_id += 1;
                     id
                 };
+                environment_ids.push((old_env_id, env.id));
             }
             workspaces.push(ws);
         }
@@ -395,8 +510,17 @@ impl PostmanState {
         self.workspaces = workspaces;
         self.next_id = next_id;
         self.settings = file.settings;
-        self.active_workspace_id = file.active_workspace_id;
-        self.active_environment_id = file.active_environment_id;
+        self.active_workspace_id = workspace_ids
+            .iter()
+            .find(|(old, _)| *old == saved_workspace_id)
+            .map(|(_, new)| *new)
+            .unwrap_or(self.workspaces[0].id);
+        self.active_environment_id = saved_environment_id.and_then(|old| {
+            environment_ids
+                .iter()
+                .find(|(saved, _)| *saved == old)
+                .map(|(_, new)| *new)
+        });
         self.selected_node = None;
         self.open_tabs.clear();
         self.dialog = None;
@@ -598,5 +722,38 @@ mod tests {
         }
         let json = serde_json::to_string(&state.snapshot()).expect("serialize");
         assert!(!json.contains("secret response"));
+    }
+
+    #[test]
+    fn state_roundtrip_preserves_tests_and_variable_pickers() {
+        let mut state = PostmanState::default();
+        {
+            let draft = state.active_draft_mut().unwrap();
+            draft.tests_enabled = true;
+            draft.tests = TextEdit::new("expect(response.status).to.equal(200);");
+            draft
+                .response_variables
+                .push(crate::state::ResponseVariable::new(
+                    "token",
+                    crate::state::ResponseVariableSource::JsonPath,
+                    "$.token",
+                ));
+            draft.variable_pickers.push(PickerState::new());
+        }
+        let dir = std::env::temp_dir().join(format!("apicraft-store-vars-{}", std::process::id()));
+        let file = state_file(&dir);
+        state.save_to_disk(&file).expect("save state");
+        let mut loaded = PostmanState::default();
+        assert!(loaded.load_from_disk(&file).expect("load state"));
+        let draft = loaded.active_draft().unwrap();
+        assert!(draft.tests_enabled);
+        assert_eq!(draft.tests.text, "expect(response.status).to.equal(200);");
+        assert_eq!(draft.response_variables.len(), 1);
+        assert_eq!(
+            draft.variable_pickers.len(),
+            draft.response_variables.len(),
+            "variable pickers are rebuilt so the variables panel cannot panic"
+        );
+        fs::remove_dir_all(&dir).ok();
     }
 }

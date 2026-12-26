@@ -104,7 +104,7 @@ fn long_response_body_scrolls_inside_its_panel() {
 
     let before = elements
         .iter()
-        .find(|element| element.key.as_deref() == Some("response-body-text"))
+        .find(|element| element.key.as_deref() == Some("code"))
         .expect("response body text")
         .scrolled;
     let (x, y) = rt.find("response-body").expect("visible body viewport");
@@ -113,7 +113,7 @@ fn long_response_body_scrolls_inside_its_panel() {
     let after = rt
         .elements()
         .into_iter()
-        .find(|element| element.key.as_deref() == Some("response-body-text"))
+        .find(|element| element.key.as_deref() == Some("code"))
         .expect("response body text after wheel")
         .scrolled;
     assert!(
@@ -140,8 +140,8 @@ fn body_editor_fits_inside_the_request_panel() {
     let panel = find("body-panel").expect("body panel");
     let editor = find("body-editor-viewport").expect("body editor viewport");
     assert!(
-        find("request-body").is_some() && find("body-line-no-1").is_some(),
-        "editable body text and line numbers are rendered"
+        find("request-body").is_some() && find("gutter-numbers").is_some(),
+        "CodeEditor and line number gutter are rendered"
     );
     assert!(
         editor.rect[1] + editor.rect[3] <= panel.rect[1] + panel.rect[3] + 1.0,
@@ -153,6 +153,43 @@ fn body_editor_fits_inside_the_request_panel() {
         panel.rect[1] + panel.rect[3] <= WINDOW_SIZE.1,
         "body panel stays inside the window: {:?}",
         panel.rect
+    );
+    assert_eq!(editor.scroll_axes, [false, true]);
+}
+
+#[test]
+fn request_body_code_editor_scrolls_long_content() {
+    let mut rt = runtime();
+    rt.click("tab-body");
+    rt.update(|s, _| {
+        let body = (1..=80)
+            .map(|i| format!("line {i:02}: {}", "x".repeat(60)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let draft = s.active_draft_mut().unwrap();
+        draft.body_type = BodyType::Json;
+        draft.body = TextEdit::new(body);
+    });
+    rt.frame(0.0);
+
+    let before = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("gutter-numbers"))
+        .expect("gutter numbers")
+        .scrolled;
+    let (x, y) = rt.find("body-editor-viewport").expect("visible viewport");
+    rt.wheel(x, y, -300.0);
+    rt.frame(0.05);
+    let after = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("gutter-numbers"))
+        .expect("gutter numbers after wheel")
+        .scrolled;
+    assert!(
+        after[1] != before[1],
+        "wheel scrolls inside the body editor: {before:?} -> {after:?}"
     );
 }
 
@@ -180,7 +217,7 @@ fn response_tabs_render_status_body_headers_and_test_results() {
             }],
         });
         draft.response_body = TextEdit::new(body);
-        s.response_body_view = "json".to_string();
+        s.response_body_view = "formatted".to_string();
     });
     rt.frame(0.0);
 
@@ -196,30 +233,35 @@ fn response_tabs_render_status_body_headers_and_test_results() {
             && subheader.rect[1] < viewport.rect[1],
         "status, tabs, subheader and body stack top-to-bottom"
     );
+    assert!(find("code").is_some(), "code line text is rendered");
     assert!(
-        find("response-body-text").is_some(),
-        "code line text is rendered"
-    );
-    assert!(
-        find("response-line-no-0").is_some(),
+        find("gutter-numbers").is_some(),
         "line number gutter is rendered"
     );
     assert!(
-        find("response-tab-json").is_some()
+        find("response-tab-formatted").is_some()
             && find("response-tab-raw").is_some()
             && find("response-tab-headers").is_some()
             && find("response-tab-tests").is_some(),
         "all response tabs are available"
     );
     assert!(
-        elements
-            .iter()
-            .any(|e| e.key.as_deref() == Some("tab-badge-text") && e.text.as_deref() == Some("2")),
+        elements.iter().any(|e| {
+            e.key.as_deref() == Some("response-tab-headers-badge-text")
+                && e.text.as_deref() == Some("2")
+        }),
         "headers tab shows the response header count"
+    );
+    assert!(
+        elements.iter().any(|e| {
+            e.key.as_deref() == Some("response-tab-tests-badge-text")
+                && e.text.as_deref() == Some("1")
+        }),
+        "test results tab shows the assertion count"
     );
 
     for tab in [
-        "response-tab-json",
+        "response-tab-formatted",
         "response-tab-raw",
         "response-tab-headers",
         "response-tab-tests",
@@ -249,8 +291,49 @@ fn response_tabs_render_status_body_headers_and_test_results() {
 
     rt.click("response-tab-raw");
     rt.frame(0.0);
-    assert!(rt.find("response-body-text").is_some());
+    assert!(rt.find("code").is_some());
     assert!(rt.find("response-headers-panel").is_none());
+}
+
+#[test]
+fn first_response_tab_label_and_body_follow_the_response_format() {
+    let mut rt = runtime();
+    let body = "<root><item id=\"1\"><name>Alice</name></item></root>";
+    rt.update(|s, _| {
+        let draft = s.active_draft_mut().unwrap();
+        draft.response = Some(ResponseView {
+            status: 200,
+            reason: "OK".to_owned(),
+            body: body.to_owned(),
+            bytes_received: body.len() as u64,
+            body_file: None,
+            headers: vec![("content-type".to_owned(), "application/xml".to_owned())],
+            duration_ms: 12,
+            test_results: vec![],
+        });
+        draft.response_body = TextEdit::new(body);
+        s.response_body_view = "formatted".to_string();
+    });
+    rt.frame(0.0);
+
+    let elements = rt.elements();
+    let find = |key: &str| elements.iter().find(|e| e.key.as_deref() == Some(key));
+    assert_eq!(
+        find("response-tab-formatted").and_then(|e| e.label.as_deref()),
+        Some("XML")
+    );
+    assert_eq!(
+        find("response-body-code").and_then(|e| e.label.as_deref()),
+        Some("Response body (XML)")
+    );
+    assert_eq!(
+        find("code").and_then(|e| e.text.as_deref()),
+        Some("<root>\n  <item id=\"1\">\n    <name>Alice</name>\n  </item>\n</root>")
+    );
+    assert_eq!(
+        find("gutter-numbers").and_then(|e| e.text.as_deref()),
+        Some("1\n2\n3\n4\n5")
+    );
 }
 
 #[test]
@@ -334,5 +417,503 @@ fn icon_buttons_expose_tooltips_and_accessible_names() {
     assert!(
         rt.find(&format!("close-tab-{first_tab}")).is_some(),
         "request tabs keep their close icon buttons"
+    );
+}
+
+#[test]
+fn response_headers_panel_fills_height_and_scrolls() {
+    let mut rt = runtime();
+    let headers = (0..30)
+        .map(|i| (format!("x-header-{i:02}"), format!("value-{i:02}")))
+        .collect::<Vec<_>>();
+    rt.update(|s, _| {
+        let draft = s.active_draft_mut().unwrap();
+        draft.response = Some(ResponseView {
+            status: 200,
+            reason: "OK".to_owned(),
+            body: "{}".to_owned(),
+            bytes_received: 2,
+            body_file: None,
+            headers: headers.clone(),
+            duration_ms: 12,
+            test_results: vec![],
+        });
+        draft.response_body = TextEdit::new("{}");
+        s.response_body_view = "headers".to_string();
+    });
+    rt.frame(0.0);
+
+    let elements = rt.elements();
+    let find = |key: &str| elements.iter().find(|e| e.key.as_deref() == Some(key));
+    let panel = find("response-headers-panel").expect("headers panel");
+    let viewport = find("response-headers-viewport").expect("headers viewport");
+    let response = find("response").expect("response card");
+    assert!(
+        viewport.rect[3] > 100.0,
+        "headers viewport fills the remaining response height: {:?}",
+        viewport.rect
+    );
+    assert_eq!(viewport.scroll_axes, [false, true]);
+    assert!(
+        panel.rect[1] + panel.rect[3] <= response.rect[1] + response.rect[3] + 1.0,
+        "headers panel stays inside the response card"
+    );
+    let before = find("response-header-row-0")
+        .expect("first header row")
+        .scrolled;
+    let (x, y) = rt
+        .find("response-headers-viewport")
+        .expect("visible viewport");
+    rt.wheel(x, y, -300.0);
+    rt.frame(0.05);
+    let after = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("response-header-row-0"))
+        .expect("first header row after wheel")
+        .scrolled;
+    assert!(
+        after[1] != before[1],
+        "wheel scrolls inside the headers viewport: {before:?} -> {after:?}"
+    );
+}
+
+#[test]
+fn response_headers_wrap_long_names_and_values() {
+    let mut rt = runtime();
+    let long_name = "x-long-header-name-that-is-quite-long";
+    let long_value = "a-very-long-value-".repeat(20);
+    rt.update(|s, _| {
+        let draft = s.active_draft_mut().unwrap();
+        draft.response = Some(ResponseView {
+            status: 200,
+            reason: "OK".to_owned(),
+            body: "{}".to_owned(),
+            bytes_received: 2,
+            body_file: None,
+            headers: vec![(long_name.to_owned(), long_value.clone())],
+            duration_ms: 12,
+            test_results: vec![],
+        });
+        draft.response_body = TextEdit::new("{}");
+        s.response_body_view = "headers".to_string();
+    });
+    rt.frame(0.0);
+
+    let elements = rt.elements();
+    let find = |key: &str| elements.iter().find(|e| e.key.as_deref() == Some(key));
+    assert_eq!(
+        find("response-header-name-0").and_then(|e| e.text.as_deref()),
+        Some(long_name)
+    );
+    assert_eq!(
+        find("response-header-value-0").and_then(|e| e.text.as_deref()),
+        Some(long_value.as_str())
+    );
+    assert!(
+        find("response-header-row-0").expect("header row").rect[3] > 24.0,
+        "long header content wraps instead of being truncated"
+    );
+}
+
+#[test]
+fn response_headers_empty_state_is_shown() {
+    let mut rt = runtime();
+    rt.update(|s, _| {
+        let draft = s.active_draft_mut().unwrap();
+        draft.response = Some(ResponseView {
+            status: 200,
+            reason: "OK".to_owned(),
+            body: "{}".to_owned(),
+            bytes_received: 2,
+            body_file: None,
+            headers: vec![],
+            duration_ms: 12,
+            test_results: vec![],
+        });
+        draft.response_body = TextEdit::new("{}");
+        s.response_body_view = "headers".to_string();
+    });
+    rt.frame(0.0);
+    assert!(
+        rt.find("response-headers-empty").is_some(),
+        "empty headers show a message"
+    );
+}
+
+#[test]
+fn script_panel_uses_code_editor_and_keeps_output_inside() {
+    let mut rt = runtime();
+    rt.click("tab-script");
+    let script = (1..=20)
+        .map(|i| format!("setHeader(\"X-{i}\", \"{i}\");"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    rt.update(|s, _| {
+        let draft = s.active_draft_mut().unwrap();
+        draft.script = TextEdit::new(script);
+        draft.script_output = TextEdit::new("script ready");
+    });
+    rt.frame(0.0);
+
+    let elements = rt.elements();
+    let find = |key: &str| elements.iter().find(|e| e.key.as_deref() == Some(key));
+    assert!(
+        find("script").is_some_and(|e| e.role == "textbox"),
+        "script editor is a CodeEditor"
+    );
+    assert!(
+        find("gutter-numbers").is_some(),
+        "script editor shows line numbers"
+    );
+    let panel = find("script-panel").expect("script panel");
+    let output = find("script-output").expect("script output");
+    assert!(
+        output.rect[1] + output.rect[3] <= panel.rect[1] + panel.rect[3] + 1.0,
+        "script output stays inside the script panel"
+    );
+}
+
+#[test]
+fn auth_variants_stay_inside_auth_panel() {
+    let mut rt = runtime();
+    for auth in [
+        AuthType::BasicAuth,
+        AuthType::BearerToken,
+        AuthType::ApiKey,
+        AuthType::None,
+        AuthType::DigestAuth,
+    ] {
+        rt.update(|s, _| {
+            let draft = s.active_draft_mut().unwrap();
+            draft.active_tab = RequestTab::Auth;
+            draft.auth.auth_type = auth.clone();
+        });
+        rt.frame(0.0);
+        let elements = rt.elements();
+        let panel = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("auth-panel"))
+            .expect("auth panel");
+        let body_key = match auth {
+            AuthType::BasicAuth => "auth-basic",
+            AuthType::BearerToken => "auth-bearer",
+            AuthType::ApiKey => "auth-api-key",
+            AuthType::None => "auth-none",
+            AuthType::DigestAuth => "auth-basic",
+        };
+        let body = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some(body_key))
+            .expect("auth body");
+        assert!(
+            body.rect[1] + body.rect[3] <= panel.rect[1] + panel.rect[3] + 1.0,
+            "{body_key} stays inside auth panel: {:?} vs {:?}",
+            body.rect,
+            panel.rect
+        );
+    }
+}
+
+#[test]
+fn settings_dialog_labels_timeout_and_limit_fields() {
+    let mut rt = runtime();
+    rt.update(|s, _| s.open_settings_dialog());
+    rt.frame(0.0);
+    let elements = rt.elements();
+    for key in [
+        "settings-connect-timeout-label",
+        "settings-request-timeout-label",
+        "settings-memory-limit-label",
+        "settings-max-response-label",
+    ] {
+        assert!(
+            elements
+                .iter()
+                .any(|e| e.key.as_deref() == Some(key) && e.text.is_some()),
+            "visible label {key} is rendered"
+        );
+    }
+}
+
+#[test]
+fn history_dialog_handles_empty_and_populated_states() {
+    let mut rt = runtime();
+    rt.update(|s, _| s.dialog = Some(Dialog::History));
+    rt.frame(0.0);
+    assert!(rt.find("history-empty").is_some());
+    assert!(rt.find("history-viewport").is_none());
+
+    rt.update(|s, _| {
+        s.history
+            .push(crate::state::draft::RequestHistoryEntry::new(
+                1,
+                "GET".to_owned(),
+                "https://httpbin.org/get".to_owned(),
+                200,
+                "OK".to_owned(),
+                42,
+                "{}".to_owned(),
+                vec![],
+            ));
+    });
+    rt.frame(0.0);
+    let viewport = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("history-viewport"))
+        .expect("history scroll viewport");
+    assert!(viewport.rect[3] > 100.0, "history list has a usable height");
+    assert_eq!(viewport.scroll_axes, [false, true]);
+}
+
+#[test]
+fn sidebar_tabs_and_environments_fit_inside_sidebar() {
+    let mut rt = runtime();
+    rt.update(|s, _| s.sidebar_tab = SidebarTab::Environment);
+    rt.frame(0.0);
+    let elements = rt.elements();
+    let find = |key: &str| elements.iter().find(|e| e.key.as_deref() == Some(key));
+    let sidebar = find("sidebar").expect("sidebar");
+    let last_tab = find("sidebar-tab-sidebar-tab-environment").expect("environment tab");
+    assert!(
+        last_tab.rect[0] + last_tab.rect[2] <= sidebar.rect[0] + sidebar.rect[2],
+        "sidebar tabs stay inside the sidebar"
+    );
+    let panel = find("environments-panel").expect("environments panel");
+    assert!(
+        panel.rect[3] > 300.0
+            && panel.rect[1] + panel.rect[3] <= sidebar.rect[1] + sidebar.rect[3] + 1.0,
+        "environments panel fills the remaining sidebar height"
+    );
+}
+
+#[test]
+fn tests_panel_uses_javascript_code_editor() {
+    let mut rt = runtime();
+    rt.click("tab-tests");
+    rt.frame(0.0);
+    let elements = rt.elements();
+    let find = |key: &str| elements.iter().find(|e| e.key.as_deref() == Some(key));
+    assert!(
+        find("tests").is_some_and(|e| e.role == "textbox"),
+        "tests panel uses CodeEditor"
+    );
+    assert!(find("gutter-numbers").is_some(), "line numbers are shown");
+}
+
+#[test]
+fn auth_type_and_api_key_location_pickers_are_independent() {
+    let mut rt = runtime();
+    rt.click("tab-auth");
+    rt.frame(0.0);
+
+    rt.click("auth-type-picker-trigger");
+    rt.frame(0.0);
+    assert!(rt.state.active_draft().unwrap().auth_picker.is_open());
+    assert!(
+        !rt.state
+            .active_draft()
+            .unwrap()
+            .auth_key_location_picker
+            .is_open()
+    );
+    assert!(rt.find("auth-type-picker-listbox").is_some());
+    assert!(rt.find("auth-api-key-location-picker-listbox").is_none());
+
+    rt.click("auth-type-picker-option-1");
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.active_draft().unwrap().auth.auth_type,
+        AuthType::BasicAuth
+    );
+    assert!(rt.find("auth-basic").is_some());
+    assert!(rt.find("auth-username").is_some());
+
+    rt.click("auth-type-picker-trigger");
+    rt.frame(0.0);
+    rt.click("auth-type-picker-option-3");
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.active_draft().unwrap().auth.auth_type,
+        AuthType::ApiKey
+    );
+    assert!(!rt.state.active_draft().unwrap().auth_picker.is_open());
+
+    rt.click("auth-api-key-location-picker-trigger");
+    rt.frame(0.0);
+    assert!(
+        rt.state
+            .active_draft()
+            .unwrap()
+            .auth_key_location_picker
+            .is_open()
+    );
+    assert!(!rt.state.active_draft().unwrap().auth_picker.is_open());
+    rt.click("auth-api-key-location-picker-option-1");
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.active_draft().unwrap().auth.api_key_location,
+        ApiKeyLocation::Query
+    );
+}
+
+#[test]
+fn response_status_bar_has_a_status_badge_and_metrics() {
+    let mut rt = runtime();
+    let body = "{\"a\":1}";
+    rt.update(|s, _| {
+        let draft = s.active_draft_mut().unwrap();
+        draft.response = Some(ResponseView {
+            status: 200,
+            reason: "OK".to_owned(),
+            body: body.to_owned(),
+            bytes_received: body.len() as u64,
+            body_file: None,
+            headers: vec![("content-type".to_owned(), "application/json".to_owned())],
+            duration_ms: 145,
+            test_results: vec![],
+        });
+        draft.response_body = TextEdit::new(body);
+    });
+    rt.frame(0.0);
+    let elements = rt.elements();
+    let find = |key: &str| elements.iter().find(|e| e.key.as_deref() == Some(key));
+    let status = find("status").expect("status bar");
+    let badge = find("status-code").expect("status badge");
+    assert!(
+        status.rect[3] >= 40.0,
+        "status bar has comfortable height: {:?}",
+        status.rect
+    );
+    assert_eq!(
+        find("status-code-text").and_then(|e| e.text.as_deref()),
+        Some("200 OK")
+    );
+    assert!(
+        badge.rect[1] >= status.rect[1]
+            && badge.rect[1] + badge.rect[3] <= status.rect[1] + status.rect[3]
+    );
+    assert_eq!(
+        find("status-time").and_then(|e| e.text.as_deref()),
+        Some("Time: 145 ms")
+    );
+    assert_eq!(
+        find("status-size").and_then(|e| e.text.as_deref()),
+        Some("Size: 7 B")
+    );
+}
+
+#[test]
+fn multipart_file_toggle_is_visible_and_switches_both_ways() {
+    let mut rt = runtime();
+    rt.click("tab-body");
+    rt.update(|s, _| {
+        s.active_draft_mut().unwrap().body_type = BodyType::MultipartForm;
+    });
+    rt.frame(0.0);
+
+    let elements = rt.elements();
+    let find = |key: &str| elements.iter().find(|e| e.key.as_deref() == Some(key));
+    let value = find("body-kv-value-0").expect("multipart value field");
+    let toggle = find("body-kv-toggle-file-0").expect("file mode toggle");
+    assert!(
+        toggle.rect[0] >= value.rect[0]
+            && toggle.rect[0] + toggle.rect[2] <= value.rect[0] + value.rect[2] + 1.0,
+        "file toggle sits inside the value field: {:?} vs {:?}",
+        toggle.rect,
+        value.rect
+    );
+
+    rt.click("body-kv-toggle-file-0");
+    rt.frame(0.0);
+    assert!(rt.state.active_draft().unwrap().params[0].is_file);
+    assert!(rt.find("body-kv-browse-0").is_some());
+    assert!(rt.find("body-kv-toggle-text-0").is_some());
+
+    rt.click("body-kv-toggle-text-0");
+    rt.frame(0.0);
+    assert!(!rt.state.active_draft().unwrap().params[0].is_file);
+    assert!(rt.find("body-kv-toggle-file-0").is_some());
+}
+
+#[test]
+fn variables_rows_and_sidebar_headers_stay_inside_their_containers() {
+    let mut rt = runtime();
+    rt.update(|s, _| {
+        let d = s.active_draft_mut().unwrap();
+        for i in 0..6 {
+            d.response_variables
+                .push(crate::state::ResponseVariable::new(
+                    format!("v{i}"),
+                    crate::state::ResponseVariableSource::JsonPath,
+                    "$.a".to_owned(),
+                ));
+            d.variable_pickers.push(anomaly_rune_ui::PickerState::new());
+        }
+    });
+    rt.click("tab-variables");
+    rt.frame(0.0);
+
+    let elements = rt.elements();
+    let find = |key: &str| elements.iter().find(|e| e.key.as_deref() == Some(key));
+    let panel = find("variables-panel").expect("variables panel");
+    let right = panel.rect[0] + panel.rect[2];
+    for key in [
+        "var-name-0",
+        "var-source-0",
+        "var-expression-0",
+        "var-remove-0",
+        "var-remove-5",
+    ] {
+        let element = find(key).unwrap_or_else(|| panic!("missing {key}"));
+        assert!(
+            element.rect[0] >= panel.rect[0] && element.rect[0] + element.rect[2] <= right + 1.0,
+            "{key} stays inside panel: {:?} vs {:?}",
+            element.rect,
+            panel.rect
+        );
+    }
+    let viewport = find("variables-viewport").expect("variables viewport");
+    assert_eq!(
+        viewport.scroll_axes,
+        [false, true],
+        "variables list scrolls"
+    );
+
+    rt.update(|s, _| s.sidebar_tab = SidebarTab::History);
+    rt.frame(0.0);
+    let elements = rt.elements();
+    let header = elements
+        .iter()
+        .find(|e| e.key.as_deref() == Some("history-header"))
+        .expect("history header");
+    let actions = elements
+        .iter()
+        .find(|e| e.key.as_deref() == Some("history-actions"))
+        .expect("history actions");
+    assert!(
+        actions.rect[0] + actions.rect[2] <= header.rect[0] + header.rect[2] + 1.0,
+        "history actions stay inside header: {:?} vs {:?}",
+        actions.rect,
+        header.rect
+    );
+
+    rt.update(|s, _| s.sidebar_tab = SidebarTab::Environment);
+    rt.frame(0.0);
+    let elements = rt.elements();
+    let header = elements
+        .iter()
+        .find(|e| e.key.as_deref() == Some("env-header"))
+        .expect("env header");
+    let actions = elements
+        .iter()
+        .find(|e| e.key.as_deref() == Some("env-header-actions"))
+        .expect("env actions");
+    assert!(
+        actions.rect[0] + actions.rect[2] <= header.rect[0] + header.rect[2] + 1.0,
+        "env actions stay inside header: {:?} vs {:?}",
+        actions.rect,
+        header.rect
     );
 }

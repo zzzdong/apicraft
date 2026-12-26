@@ -129,6 +129,42 @@ fn settings_panel(draft: &SettingsDraft, cancel: El, p: Paint, layer: &mut Vec<E
             }
         })
         .build(p);
+    let follow_redirects_row = SettingsRow::new("settings-follow-redirects-row", "Follow redirects")
+        .description("Automatically follow HTTP redirects (301, 302, 303, 307, 308).")
+        .switch(draft.follow_redirects, |s: &mut PostmanState, on| {
+            if let Some(Dialog::Settings(draft)) = &mut s.dialog {
+                draft.follow_redirects = on;
+            }
+        })
+        .build(p);
+    let client_cert_row = SettingsRow::new("settings-client-cert-row", "Client certificate")
+        .description("PEM client certificate file for mutual TLS (mTLS).")
+        .control(
+            TextInput::new(&draft.client_cert_path)
+                .label("Client certificate (.pem)")
+                .placeholder("Path to client certificate PEM file")
+                .width(None)
+                .on_edit(|s: &mut PostmanState| match &mut s.dialog {
+                    Some(Dialog::Settings(draft)) => &mut draft.client_cert_path,
+                    _ => unreachable!("settings dialog is open"),
+                })
+                .build(p.k),
+        )
+        .build(p);
+    let client_key_row = SettingsRow::new("settings-client-key-row", "Client private key")
+        .description("PEM private key file matching the client certificate.")
+        .control(
+            TextInput::new(&draft.client_key_path)
+                .label("Private key (.pem)")
+                .placeholder("Path to client private key PEM file")
+                .width(None)
+                .on_edit(|s: &mut PostmanState| match &mut s.dialog {
+                    Some(Dialog::Settings(draft)) => &mut draft.client_key_path,
+                    _ => unreachable!("settings dialog is open"),
+                })
+                .build(p.k),
+        )
+        .build(p);
     let dark_mode_row = SettingsRow::new("settings-dark-mode-row", "Theme")
         .description("Application color theme.")
         .switch(
@@ -160,6 +196,9 @@ fn settings_panel(draft: &SettingsDraft, cancel: El, p: Paint, layer: &mut Vec<E
         )
         .child(no_proxy)
         .child(ignore_row)
+        .child(follow_redirects_row)
+        .child(client_cert_row)
+        .child(client_key_row)
         .child(dark_mode_row)
         .child(
             text("Timeouts & large responses")
@@ -177,6 +216,13 @@ fn settings_panel(draft: &SettingsDraft, cancel: El, p: Paint, layer: &mut Vec<E
                         .key("settings-connect-wrap")
                         .grow(1.0)
                         .min_w(0.0)
+                        .gap(4.0)
+                        .child(
+                            text("Connect timeout (s)")
+                                .key("settings-connect-timeout-label")
+                                .font(p.meta())
+                                .color(p.muted()),
+                        )
                         .child(connect_timeout),
                 )
                 .child(
@@ -184,6 +230,13 @@ fn settings_panel(draft: &SettingsDraft, cancel: El, p: Paint, layer: &mut Vec<E
                         .key("settings-total-wrap")
                         .grow(1.0)
                         .min_w(0.0)
+                        .gap(4.0)
+                        .child(
+                            text("Total timeout (s)")
+                                .key("settings-request-timeout-label")
+                                .font(p.meta())
+                                .color(p.muted()),
+                        )
                         .child(request_timeout),
                 ),
         )
@@ -197,6 +250,13 @@ fn settings_panel(draft: &SettingsDraft, cancel: El, p: Paint, layer: &mut Vec<E
                         .key("settings-memory-wrap")
                         .grow(1.0)
                         .min_w(0.0)
+                        .gap(4.0)
+                        .child(
+                            text("In-memory body (MiB)")
+                                .key("settings-memory-limit-label")
+                                .font(p.meta())
+                                .color(p.muted()),
+                        )
                         .child(memory_limit),
                 )
                 .child(
@@ -204,6 +264,13 @@ fn settings_panel(draft: &SettingsDraft, cancel: El, p: Paint, layer: &mut Vec<E
                         .key("settings-max-wrap")
                         .grow(1.0)
                         .min_w(0.0)
+                        .gap(4.0)
+                        .child(
+                            text("Max response (MiB)")
+                                .key("settings-max-response-label")
+                                .font(p.meta())
+                                .color(p.muted()),
+                        )
                         .child(max_response),
                 ),
         );
@@ -369,53 +436,43 @@ fn history_panel(s: &PostmanState, p: Paint) -> El {
         })
         .collect();
 
-    let list = col()
-        .key("history-list")
-        .w_full()
-        .gap(2.0)
-        .pb(6.0)
-        .children(entries);
-    let viewport = col()
-        .key("history-viewport")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .max_h(400.0)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
-        .child(list);
-    let list_area = rune_kit::scroll_bar(p.k, "history-area", "history-viewport", viewport)
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0);
-
-    let empty = if s.history.is_empty() {
-        Some(
-            col()
-                .key("history-empty")
-                .w_full()
-                .h_full()
-                .items_center()
-                .justify_center()
-                .gap(8.0)
-                .px(24.0)
-                .py(24.0)
-                .child(
-                    text("No request history yet")
-                        .key("history-empty-text")
-                        .font(p.row_title())
-                        .color(p.muted()),
-                )
-                .child(
-                    text("Send requests to see them here.")
-                        .key("history-empty-desc")
-                        .font(p.description())
-                        .color(p.faint()),
-                ),
-        )
+    let content: El = if entries.is_empty() {
+        col()
+            .key("history-empty")
+            .w_full()
+            .items_center()
+            .justify_center()
+            .gap(8.0)
+            .px(24.0)
+            .py(32.0)
+            .child(
+                text("No request history yet")
+                    .key("history-empty-text")
+                    .font(p.row_title())
+                    .color(p.muted()),
+            )
+            .child(
+                text("Send requests to see them here.")
+                    .key("history-empty-desc")
+                    .font(p.description())
+                    .color(p.faint()),
+            )
     } else {
-        None
+        let list = col()
+            .key("history-list")
+            .w_full()
+            .gap(2.0)
+            .pb(6.0)
+            .children(entries);
+        let viewport = col()
+            .key("history-viewport")
+            .w_full()
+            .h(360.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(list);
+        rune_kit::scroll_bar(p.k, "history-area", "history-viewport", viewport).w_full()
     };
 
     let body = col()
@@ -430,16 +487,17 @@ fn history_panel(s: &PostmanState, p: Paint) -> El {
                 .font(p.row_title())
                 .color(p.text()),
         )
-        .child(list_area);
-
-    let body = if let Some(empty) = empty {
-        body.child(empty)
-    } else {
-        body
-    };
+        .child(content);
 
     ModalPanel::new("history-dialog", "Request History", ModalWidth::Wide)
         .body(body)
+        .button(
+            Button::new("Close")
+                .tone(ButtonTone::Primary)
+                .key("history-dialog-close")
+                .on_press(|s: &mut PostmanState| s.dialog = None)
+                .build(p),
+        )
         .build(p)
 }
 
@@ -642,7 +700,9 @@ pub(crate) fn dialog_overlay(s: &PostmanState, p: Paint, layer: &mut Vec<El>) {
                     text(body.clone())
                         .key("message-body")
                         .font(p.row_title())
-                        .color(p.text()),
+                        .color(p.text())
+                        .wrap()
+                        .wrap_anywhere(),
                 )
                 .button(
                     Button::new("Close")

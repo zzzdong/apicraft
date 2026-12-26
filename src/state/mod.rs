@@ -25,10 +25,11 @@ pub mod tree;
 pub use draft::*;
 pub use method::MethodChoice;
 pub use settings::{AppSettings, ProxyMode, SettingsDraft};
-pub use tree::TreeNode;
+pub use tree::{DragItem, DragTarget, TreeNode};
 use tree::{
     clone_tree_node, collect_request_ids, find_draft, find_draft_mut, find_node, find_node_mut,
-    first_request_id, for_each_draft_mut, insert_after, insert_node, remove_node,
+    first_request_id, for_each_draft_mut, insert_after, insert_node, insert_node_before,
+    is_descendant, remove_node,
 };
 
 /// One environment with its key/value variables.
@@ -116,12 +117,14 @@ pub struct PostmanState {
     pub next_history_id: u64,
     /// Cookie jar shared across all requests.
     pub cookie_jar: crate::state::draft::CookieJar,
-    /// Currently selected response tab ("json", "raw", "headers", "tests").
+    /// Currently selected response tab ("formatted", "raw", "headers", "tests").
     pub response_body_view: String,
-    /// Pretty-print JSON in the response body view.
+    /// Pretty-print structured bodies (JSON / XML / HTML) in the response body view.
     pub response_pretty: bool,
     /// Active sidebar tab: Collection / History / Environment.
     pub sidebar_tab: SidebarTab,
+    /// Current drag-over hover target in the collection tree (None when not dragging).
+    pub drag_target: Option<DragTarget>,
 }
 
 /// Sidebar tab selection.
@@ -184,9 +187,10 @@ impl Default for PostmanState {
             history: Vec::new(),
             next_history_id: 1,
             cookie_jar: CookieJar::default(),
-            response_body_view: "json".to_string(),
+            response_body_view: "formatted".to_string(),
             response_pretty: true,
             sidebar_tab: SidebarTab::Collection,
+            drag_target: None,
         };
 
         let ws_id = state.take_id();
@@ -250,7 +254,7 @@ impl Default for PostmanState {
 }
 
 impl PostmanState {
-    fn take_id(&mut self) -> u64 {
+    pub(crate) fn take_id(&mut self) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
         id
@@ -320,18 +324,18 @@ impl PostmanState {
     }
 
     pub fn send_active(&mut self, tx: &mut Tx) {
-        let vars = self.active_environment_vars();
+        let mut vars = self.active_environment_vars();
+        if let Some(draft) = self.active_draft() {
+            vars.extend(draft.extracted_variables.iter().cloned());
+        }
         let settings = self.settings.clone();
-        // Compute cookie header before borrowing draft mutably.
+        // Compute cookie header before borrowing draft mutably, using the substituted URL.
         let cookie_header = {
             if let Some(draft) = self.active_draft() {
-                if let Ok(uri) = draft.url.text.parse::<::http::Uri>() {
-                    if let Some(domain) = uri.host() {
-                        let path = uri.path();
-                        self.cookie_jar.cookie_header(domain, path)
-                    } else {
-                        None
-                    }
+                let url = crate::state::http::substitute_variables(&draft.url.text, &vars);
+                if let Ok(uri) = url.parse::<Uri>() {
+                    uri.host()
+                        .and_then(|domain| self.cookie_jar.cookie_header(domain, uri.path()))
                 } else {
                     None
                 }
@@ -340,38 +344,14 @@ impl PostmanState {
             }
         };
         if let Some(draft) = self.active_draft_mut() {
-            if let Some(cookie_header) = cookie_header {
-                let cookie_header_cloned = cookie_header.clone();
-                let has_cookie = {
-                    let headers = &draft.headers;
-                    headers
-                        .iter()
-                        .any(|h| h.name.text.eq_ignore_ascii_case("cookie"))
-                };
-                if has_cookie {
-                    for h in &mut draft.headers {
-                        if h.name.text.eq_ignore_ascii_case("cookie") {
-                            if !h.value.text.is_empty() {
-                                h.value.text =
-                                    format!("{}; {}", h.value.text, cookie_header_cloned);
-                            } else {
-                                h.value.text = cookie_header_cloned.clone();
-                            }
-                        }
-                    }
-                } else {
-                    draft
-                        .headers
-                        .push(HeaderRow::new("Cookie", cookie_header_cloned));
-                }
-            }
-            draft.send(&vars, settings, tx);
+            draft.send(&vars, cookie_header, settings, tx);
         }
     }
 
     /// Poll every draft; multiple tabs may have independent in-flight requests.
     pub fn poll_all(&mut self, tx: &mut Tx) -> bool {
         let mut changed = false;
+        let base_vars = self.active_environment_vars();
         for workspace in &mut self.workspaces {
             for_each_draft_mut(&mut workspace.tree, &mut |draft| {
                 let (draft_changed, entry) = draft.poll_latest(self.next_history_id, tx);
@@ -384,8 +364,12 @@ impl PostmanState {
                     }
                     self.history.push(entry);
                 }
-                // Process Set-Cookie headers from the response.
+                // Process Set-Cookie headers from the response using the substituted URL.
                 if let Some(response) = draft.response.as_ref() {
+                    let mut vars = base_vars.clone();
+                    vars.extend(draft.extracted_variables.iter().cloned());
+                    let url = crate::state::http::substitute_variables(&draft.url.text, &vars);
+                    let uri = url.parse::<Uri>().ok();
                     for (name, value) in &response.headers {
                         if name.eq_ignore_ascii_case("set-cookie")
                             && let Some((cookie_name, cookie_value)) = value.split_once('=')
@@ -398,16 +382,8 @@ impl PostmanState {
                                     .unwrap_or(cookie_value)
                                     .trim()
                                     .to_owned(),
-                                if let Ok(uri) = draft.url.text.parse::<Uri>() {
-                                    uri.host().unwrap_or("").to_owned()
-                                } else {
-                                    String::new()
-                                },
-                                if let Ok(uri) = draft.url.text.parse::<Uri>() {
-                                    uri.path().to_owned()
-                                } else {
-                                    String::new()
-                                },
+                                uri.as_ref().and_then(|u| u.host()).unwrap_or("").to_owned(),
+                                uri.as_ref().map(|u| u.path()).unwrap_or("").to_owned(),
                             );
                             self.cookie_jar.set_cookie(cookie);
                         }
@@ -679,6 +655,57 @@ impl PostmanState {
         self.context_menu.close();
         self.context_target = None;
         self.context_point = None;
+    }
+
+    pub fn set_drag_target(&mut self, target: Option<DragTarget>) {
+        self.drag_target = target;
+    }
+
+    pub fn clear_drag_target(&mut self) {
+        self.drag_target = None;
+    }
+
+    /// Move the dragged collection item (`item_id`) to `target`. Refuses no-op moves and moves
+    /// that would nest a folder inside its own subtree (a cycle). IDs are preserved, so open
+    /// tabs and the active/selected request stay valid across the move.
+    pub fn move_node(&mut self, item_id: u64, target: DragTarget) {
+        match target {
+            DragTarget::Before(id) if id == item_id => return,
+            DragTarget::IntoFolder(id) if id == item_id => return,
+            _ => {}
+        }
+        let tree = &self.active_workspace().tree;
+        // A folder may not be dropped into its own subtree.
+        if find_node(tree, item_id).is_some_and(TreeNode::is_folder) {
+            match target {
+                DragTarget::IntoFolder(folder_id)
+                    if is_descendant(tree, folder_id, item_id) =>
+                {
+                    return;
+                }
+                DragTarget::Before(sibling_id) if is_descendant(tree, item_id, sibling_id) => {
+                    return;
+                }
+                _ => {}
+            }
+        }
+        let Some(removed) = remove_node(&mut self.active_workspace_mut().tree, item_id) else {
+            return;
+        };
+        let placed = match target {
+            DragTarget::Root => insert_node(&mut self.active_workspace_mut().tree, None, removed),
+            DragTarget::IntoFolder(folder_id) => {
+                insert_node(&mut self.active_workspace_mut().tree, Some(folder_id), removed)
+            }
+            DragTarget::Before(sibling_id) => {
+                insert_node_before(&mut self.active_workspace_mut().tree, sibling_id, removed)
+            }
+        };
+        if let Err(node) = placed {
+            // Target vanished mid-move (e.g. its parent was also dragged): restore at root so no
+            // item is lost.
+            let _ = insert_node(&mut self.active_workspace_mut().tree, None, node);
+        }
     }
 
     pub fn is_folder(&self, id: u64) -> bool {

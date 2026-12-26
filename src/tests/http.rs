@@ -445,3 +445,35 @@ fn sending_a_request_adds_an_entry_to_sidebar_history() {
 
     let _ = server.join();
 }
+
+#[test]
+fn query_params_and_form_body_are_separate_and_substitute_variables() {
+    let server = TestServer::start(1);
+    let mut rt = runtime();
+    rt.update(|s, _| {
+        let draft = s.active_draft_mut().unwrap();
+        draft.method = MethodChoice::Post;
+        draft.url = TextEdit::new(server.url("/submit"));
+        draft.body_type = BodyType::UrlEncoded;
+        draft.query_params = vec![HeaderRow::new("api_key", "abc")];
+        draft.params = vec![
+            HeaderRow::new("token", "{{secret}}"),
+            HeaderRow::new("city", "New York"),
+        ];
+        draft
+            .extracted_variables
+            .push(("secret".to_owned(), "s3cr3t".to_owned()));
+    });
+    rt.click("send");
+    wait_for_reply(&mut rt);
+
+    let captured = server.join().pop().expect("captured request");
+    assert!(
+        captured
+            .request_line
+            .starts_with("POST /submit?api_key=abc "),
+        "query params come only from the Params tab: {}",
+        captured.request_line
+    );
+    assert_eq!(captured.body, "token=s3cr3t&city=New%20York");
+}

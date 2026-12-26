@@ -339,8 +339,112 @@ fn cancelled_token_aborts_execute_http() {
 
 #[test]
 fn tls_config_installs_no_verify_only_when_requested() {
-    let strict = crate::net::tls::client_config(false).expect("strict config");
-    let permissive = crate::net::tls::client_config(true).expect("permissive config");
+    let strict = crate::net::tls::client_config(false, None, None).expect("strict config");
+    let permissive = crate::net::tls::client_config(true, None, None).expect("permissive config");
     assert!(!format!("{strict:?}").contains("NoVerify"));
     assert!(format!("{permissive:?}").contains("NoVerify"));
+}
+
+#[test]
+fn cookies_work_with_variable_urls_without_mutating_draft_headers() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind cookie server");
+    let addr = listener.local_addr().expect("cookie server addr");
+    let (tx, rx) = mpsc::channel::<Captured>();
+    let server = thread::spawn(move || {
+        for index in 0..2 {
+            let (mut stream, _) = listener.accept().expect("accept cookie request");
+            tx.send(read_request(&stream)).ok();
+            let response = if index == 0 {
+                "HTTP/1.1 200 OK\r\nSet-Cookie: sid=abc123; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            } else {
+                "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            };
+            stream.write_all(response.as_bytes()).expect("cookie reply");
+        }
+    });
+
+    let mut rt = runtime();
+    rt.update(|s, _| {
+        let draft = s.active_draft_mut().unwrap();
+        draft
+            .extracted_variables
+            .push(("api_host".to_owned(), format!("http://{addr}")));
+        draft.url = TextEdit::new("{{api_host}}/api");
+    });
+    rt.click("send");
+    wait_for_reply(&mut rt);
+    rt.click("send");
+    wait_for_reply(&mut rt);
+    server.join().expect("cookie server");
+
+    let first = rx.recv().expect("first request");
+    let second = rx.recv().expect("second request");
+    assert!(header(&first.headers, "cookie").is_none());
+    assert_eq!(
+        header(&second.headers, "cookie").as_deref(),
+        Some("sid=abc123")
+    );
+    assert!(
+        rt.state
+            .active_draft()
+            .unwrap()
+            .headers
+            .iter()
+            .all(|h| !h.name.text.eq_ignore_ascii_case("cookie")),
+        "cookie jar must not write cookies into the editable request headers"
+    );
+}
+
+#[test]
+fn redirect_switches_put_to_get_and_strips_credentials_across_origins() {
+    let first_listener = TcpListener::bind("127.0.0.1:0").expect("bind first server");
+    let first_addr = first_listener.local_addr().expect("first addr");
+    let second_listener = TcpListener::bind("127.0.0.1:0").expect("bind second server");
+    let second_addr = second_listener.local_addr().expect("second addr");
+    let (tx, rx) = mpsc::channel::<Captured>();
+    let first = thread::spawn(move || {
+        let (mut stream, _) = first_listener.accept().expect("accept first request");
+        let _ = read_request(&stream);
+        let response = format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://{second_addr}/target\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        stream
+            .write_all(response.as_bytes())
+            .expect("redirect reply");
+    });
+    let second = thread::spawn(move || {
+        let (mut stream, _) = second_listener.accept().expect("accept redirect request");
+        tx.send(read_request(&stream)).ok();
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .expect("final reply");
+    });
+
+    let mut rt = runtime();
+    rt.update(|s, _| {
+        let draft = s.active_draft_mut().unwrap();
+        draft.method = crate::state::MethodChoice::Put;
+        draft.url = TextEdit::new(format!("http://{first_addr}/start"));
+        draft.headers = vec![
+            HeaderRow::new("Authorization".to_owned(), "Bearer secret".to_owned()),
+            HeaderRow::new("Cookie".to_owned(), "a=1".to_owned()),
+            HeaderRow::new("Content-Type".to_owned(), "text/plain".to_owned()),
+        ];
+        draft.body = TextEdit::new("payload".to_owned());
+    });
+    rt.click("send");
+    wait_for_reply(&mut rt);
+    first.join().expect("first server");
+    second.join().expect("second server");
+
+    let captured = rx.recv().expect("redirected request");
+    assert!(
+        captured.request_line.starts_with("GET /target "),
+        "got: {}",
+        captured.request_line
+    );
+    assert!(captured.body.is_empty(), "redirect to GET drops the body");
+    assert!(header(&captured.headers, "authorization").is_none());
+    assert!(header(&captured.headers, "cookie").is_none());
+    assert!(header(&captured.headers, "content-type").is_none());
 }

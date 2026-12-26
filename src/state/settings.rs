@@ -54,6 +54,9 @@ fn default_connect_timeout() -> u64 {
 fn default_request_timeout() -> u64 {
     60
 }
+fn default_follow_redirects() -> bool {
+    true
+}
 fn default_memory_limit() -> u64 {
     2
 }
@@ -71,6 +74,9 @@ pub struct AppSettings {
     /// Dark mode override: None = follow system, Some(true) = dark, Some(false) = light.
     #[serde(default)]
     pub dark_mode: Option<bool>,
+    /// Whether the client automatically follows HTTP redirects (301/302/303/307/308).
+    #[serde(default = "default_follow_redirects")]
+    pub follow_redirects: bool,
     #[serde(default = "default_connect_timeout")]
     pub connect_timeout_secs: u64,
     #[serde(default = "default_request_timeout")]
@@ -81,6 +87,12 @@ pub struct AppSettings {
     /// Hard cap on response size in MiB.
     #[serde(default = "default_max_response")]
     pub max_response_mb: u64,
+    /// Path to a PEM client certificate for mutual TLS (mTLS).
+    #[serde(default)]
+    pub client_cert_path: String,
+    /// Path to the PEM private key matching the client certificate.
+    #[serde(default)]
+    pub client_key_path: String,
 }
 
 impl Default for AppSettings {
@@ -91,10 +103,13 @@ impl Default for AppSettings {
             no_proxy: String::new(),
             ignore_ssl_errors: false,
             dark_mode: None,
+            follow_redirects: true,
             connect_timeout_secs: default_connect_timeout(),
             request_timeout_secs: default_request_timeout(),
             memory_limit_mb: default_memory_limit(),
             max_response_mb: default_max_response(),
+            client_cert_path: String::new(),
+            client_key_path: String::new(),
         }
     }
 }
@@ -119,6 +134,9 @@ pub struct SettingsDraft {
     pub proxy_url: TextEdit,
     pub no_proxy: TextEdit,
     pub ignore_ssl_errors: bool,
+    pub follow_redirects: bool,
+    pub client_cert_path: TextEdit,
+    pub client_key_path: TextEdit,
     pub dark_mode: TextEdit,
     pub connect_timeout: TextEdit,
     pub request_timeout: TextEdit,
@@ -134,6 +152,9 @@ impl SettingsDraft {
             proxy_url: TextEdit::new(settings.proxy_url.as_str()),
             no_proxy: TextEdit::new(settings.no_proxy.as_str()),
             ignore_ssl_errors: settings.ignore_ssl_errors,
+            follow_redirects: settings.follow_redirects,
+            client_cert_path: TextEdit::new(settings.client_cert_path.as_str()),
+            client_key_path: TextEdit::new(settings.client_key_path.as_str()),
             dark_mode: TextEdit::new(
                 settings
                     .dark_mode
@@ -162,11 +183,14 @@ impl SettingsDraft {
             proxy_url: self.proxy_url.text.trim().to_owned(),
             no_proxy: self.no_proxy.text.trim().to_owned(),
             ignore_ssl_errors: self.ignore_ssl_errors,
+            follow_redirects: self.follow_redirects,
             dark_mode: match self.dark_mode.text.trim() {
                 "dark" => Some(true),
                 "light" => Some(false),
                 _ => None,
             },
+            client_cert_path: self.client_cert_path.text.trim().to_owned(),
+            client_key_path: self.client_key_path.text.trim().to_owned(),
             connect_timeout_secs: Self::parse_limit(
                 &self.connect_timeout.text,
                 defaults.connect_timeout_secs,
@@ -193,10 +217,13 @@ mod tests {
             no_proxy: "127.0.0.1".into(),
             ignore_ssl_errors: true,
             dark_mode: Some(true),
+            follow_redirects: true,
             connect_timeout_secs: 5,
             request_timeout_secs: 30,
             memory_limit_mb: 4,
             max_response_mb: 1024,
+            client_cert_path: "".into(),
+            client_key_path: "".into(),
         };
         let json = serde_json::to_string(&settings).expect("serialize settings");
         let parsed: AppSettings = serde_json::from_str(&json).expect("parse settings");

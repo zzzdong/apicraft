@@ -1,10 +1,11 @@
-//! Bottom response panel with status line, JSON / Raw / Headers / Test Results tabs and code body.
+//! Bottom response panel with status line, format-aware body / Raw / Headers / Test Results tabs and code body.
 
+use std::borrow::Cow;
 use std::path::PathBuf;
 
 use anomaly_rune_ui::{Callout, EmptyState, Paint, SurfaceLevel, Tone, surface};
-use rune::{Align, Color, El, FileDialogOptions, ScrollSpec, Span, Tx, col, el, row, text};
-use rune_kit::IconButtonVariant;
+use rune::{Color, El, FileDialogOptions, ScrollSpec, Tx, col, el, row, text};
+use rune_kit::{CodeView, IconButtonVariant};
 use rune_theme_opencode::icons;
 use serde_json::Value;
 
@@ -13,8 +14,6 @@ use crate::ui::{PRIMARY_KEY, hairline, icon_btn, status_tone};
 
 /// Cap rendered code lines so a 64 KiB single-line-per-char body cannot stall a frame.
 const MAX_BODY_LINES: usize = 1500;
-const LINE_H: f32 = 18.0;
-const GUTTER_W: f32 = 46.0;
 
 fn save_response(source: PathBuf, tx: &mut Tx) {
     let options = FileDialogOptions {
@@ -49,10 +48,94 @@ fn response_content_type(response: &ResponseView) -> Option<String> {
         .map(|v| v.trim().to_ascii_lowercase())
 }
 
-fn is_json_response(response: &ResponseView, body: &str) -> bool {
-    response_content_type(response).is_some_and(|ct| {
-        ct.contains("application/json") || ct.ends_with("/json") || ct.contains("+json")
-    }) || body.trim_start().starts_with(['{', '['])
+/// Body format detected from the response Content-Type header (or sniffed from the body).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BodyFormat {
+    Json,
+    Xml,
+    Html,
+    Text,
+}
+
+impl BodyFormat {
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Json => "JSON",
+            Self::Xml => "XML",
+            Self::Html => "HTML",
+            Self::Text => "Text",
+        }
+    }
+
+    const fn is_structured(self) -> bool {
+        !matches!(self, Self::Text)
+    }
+
+    const fn language(self) -> Option<&'static str> {
+        match self {
+            Self::Json => Some("json"),
+            Self::Xml => Some("xml"),
+            Self::Html => Some("html"),
+            Self::Text => None,
+        }
+    }
+}
+
+fn detect_body_format(response: &ResponseView, body: &str) -> BodyFormat {
+    if let Some(ct) = response_content_type(response) {
+        // Check html before xml so application/xhtml+xml is treated as HTML.
+        if ct.contains("html") {
+            return BodyFormat::Html;
+        }
+        if ct.contains("json") {
+            return BodyFormat::Json;
+        }
+        if ct.contains("xml") {
+            return BodyFormat::Xml;
+        }
+    }
+    sniff_body_format(body)
+}
+
+/// Sniffs a body's language from its leading characters when no Content-Type is available.
+pub(crate) fn detect_body_language(body: &str) -> Option<&'static str> {
+    sniff_body_format(body).language()
+}
+
+fn sniff_body_format(body: &str) -> BodyFormat {
+    let trimmed = body.trim_start();
+    if trimmed.starts_with(['{', '[']) {
+        return BodyFormat::Json;
+    }
+    if trimmed.starts_with('<') {
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("<!doctype html")
+            || lower.starts_with("<html")
+            || lower.starts_with("<head")
+            || lower.starts_with("<body")
+        {
+            return BodyFormat::Html;
+        }
+        if matches!(
+            trimmed.as_bytes().get(1),
+            Some(b'a'..=b'z' | b'A'..=b'Z' | b'?' | b'!')
+        ) {
+            return BodyFormat::Xml;
+        }
+    }
+    BodyFormat::Text
+}
+
+fn format_body(body: &str, format: BodyFormat, pretty: bool) -> String {
+    if !pretty || !format.is_structured() {
+        return body.to_owned();
+    }
+    match format {
+        BodyFormat::Json => pretty_json(body),
+        BodyFormat::Xml => pretty_markup(body, false),
+        BodyFormat::Html => pretty_markup(body, true),
+        BodyFormat::Text => body.to_owned(),
+    }
 }
 
 fn pretty_json(body: &str) -> String {
@@ -62,79 +145,244 @@ fn pretty_json(body: &str) -> String {
         .unwrap_or_else(|| body.to_owned())
 }
 
-/// Syntax colours for a single pretty-printed JSON line: keys, string values, literals, punctuation.
-pub(crate) fn json_line_spans(line: &str, p: Paint) -> Vec<Span> {
-    let bytes = line.as_bytes();
-    let key_color = p.tone(Tone::Danger);
-    let string_color = p.tone(Tone::Accent);
-    let literal_color = p.tone(Tone::Warning);
-    let punctuation_color = p.muted();
-    let mut spans = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'"' {
-            let start = i;
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                    i += 2;
-                    continue;
-                }
-                if bytes[i] == b'"' {
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            let mut j = i;
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            let color = if bytes.get(j) == Some(&b':') {
-                key_color
-            } else {
-                string_color
-            };
-            spans.push(Span::new(start, i).color(color));
-        } else if bytes[i].is_ascii_digit()
-            || (bytes[i] == b'-' && bytes.get(i + 1).is_some_and(u8::is_ascii_digit))
-        {
-            let start = i;
-            i += 1;
-            while i < bytes.len()
-                && (bytes[i].is_ascii_digit()
-                    || matches!(bytes[i], b'.' | b'e' | b'E' | b'+' | b'-'))
-            {
-                i += 1;
-            }
-            spans.push(Span::new(start, i).color(literal_color));
-        } else if line.get(i..).is_some_and(|rest| {
-            rest.starts_with("true") || rest.starts_with("false") || rest.starts_with("null")
-        }) {
-            let len = if line[i..].starts_with("true") {
-                4
-            } else if line[i..].starts_with("false") {
-                5
-            } else {
-                4
-            };
-            spans.push(Span::new(i, i + len).color(literal_color));
-            i += len;
-        } else if matches!(bytes[i], b'{' | b'}' | b'[' | b']' | b':' | b',') {
-            spans.push(Span::new(i, i + 1).color(punctuation_color));
-            i += 1;
-        } else {
-            i += 1;
-        }
-    }
-    spans
+const HTML_VOID_ELEMENTS: &[&str] = &[
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source",
+    "track", "wbr",
+];
+
+#[derive(Debug)]
+enum MarkupToken<'a> {
+    Declaration(&'a str),
+    Comment(&'a str),
+    CData(&'a str),
+    Start {
+        name: &'a str,
+        raw: &'a str,
+        self_closing: bool,
+    },
+    End {
+        name: &'a str,
+        raw: &'a str,
+    },
+    Text(&'a str),
 }
 
-pub(crate) fn hairline_ink(p: Paint) -> Color {
-    if p.dark() {
-        Color::WHITE.alpha(0.06)
+fn tokenize_markup(input: &str, html: bool) -> Vec<MarkupToken<'_>> {
+    let bytes = input.as_bytes();
+    let mut tokens = Vec::new();
+    let mut i = 0;
+    let mut text_start = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        if i > text_start {
+            tokens.push(MarkupToken::Text(&input[text_start..i]));
+        }
+        let start = i;
+        if input[i..].starts_with("<!--") {
+            if let Some(rel) = input[i + 4..].find("-->") {
+                let end = i + 4 + rel + 3;
+                tokens.push(MarkupToken::Comment(&input[start..end]));
+                i = end;
+                text_start = i;
+                continue;
+            }
+            tokens.push(MarkupToken::Text(&input[start..]));
+            break;
+        }
+        if input[i..].starts_with("<![CDATA[") {
+            if let Some(rel) = input[i + 9..].find("]]>") {
+                let end = i + 9 + rel + 3;
+                tokens.push(MarkupToken::CData(&input[start..end]));
+                i = end;
+                text_start = i;
+                continue;
+            }
+            tokens.push(MarkupToken::Text(&input[start..]));
+            break;
+        }
+        let mut j = i + 1;
+        let mut quote = None::<u8>;
+        let mut bracket_depth = 0usize;
+        while j < bytes.len() {
+            let b = bytes[j];
+            if let Some(q) = quote {
+                if b == q {
+                    quote = None;
+                }
+            } else if matches!(b, b'"' | b'\'') {
+                quote = Some(b);
+            } else if b == b'[' {
+                bracket_depth += 1;
+            } else if b == b']' {
+                bracket_depth = bracket_depth.saturating_sub(1);
+            } else if b == b'>' && bracket_depth == 0 {
+                break;
+            }
+            j += 1;
+        }
+        if j >= bytes.len() {
+            tokens.push(MarkupToken::Text(&input[start..]));
+            break;
+        }
+        let end = j + 1;
+        let raw = &input[start..end];
+        let inner = input[start + 1..j].trim();
+        if inner.starts_with('?') || inner.starts_with("!DOCTYPE") || inner.starts_with("!doctype")
+        {
+            tokens.push(MarkupToken::Declaration(raw));
+        } else if let Some(name_part) = inner.strip_prefix('/') {
+            let name = name_part
+                .split(|c: char| c.is_ascii_whitespace() || c == '>')
+                .next()
+                .unwrap_or("");
+            if name.is_empty() {
+                tokens.push(MarkupToken::Text(raw));
+            } else {
+                tokens.push(MarkupToken::End { name, raw });
+            }
+        } else {
+            let body = inner.strip_suffix('/').map(str::trim).unwrap_or(inner);
+            let name = body
+                .split(|c: char| c.is_ascii_whitespace() || c == '/')
+                .next()
+                .unwrap_or("");
+            if name.is_empty() {
+                tokens.push(MarkupToken::Text(raw));
+            } else {
+                let self_closing = inner.ends_with('/')
+                    || (html
+                        && HTML_VOID_ELEMENTS
+                            .iter()
+                            .any(|void| void.eq_ignore_ascii_case(name)));
+                tokens.push(MarkupToken::Start {
+                    name,
+                    raw,
+                    self_closing,
+                });
+            }
+        }
+        i = end;
+        text_start = i;
+    }
+    if text_start < bytes.len() {
+        tokens.push(MarkupToken::Text(&input[text_start..]));
+    }
+    tokens
+}
+
+fn push_indent(out: &mut String, indent: usize) {
+    for _ in 0..indent {
+        out.push_str("  ");
+    }
+}
+
+fn start_markup_line(out: &mut String, indent: usize) {
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    push_indent(out, indent);
+}
+
+/// Indents XML/HTML markup with two spaces per level, keeping leaf text inline.
+fn pretty_markup(input: &str, html: bool) -> String {
+    let tokens = tokenize_markup(input, html);
+    let mut out = String::new();
+    let mut indent = 0usize;
+    let mut i = 0;
+    while i < tokens.len() {
+        match &tokens[i] {
+            MarkupToken::Text(t) => {
+                let t = t.trim();
+                if !t.is_empty() {
+                    if out.is_empty() || out.ends_with('\n') {
+                        push_indent(&mut out, indent);
+                    }
+                    out.push_str(t);
+                }
+                i += 1;
+            }
+            MarkupToken::Declaration(raw) | MarkupToken::Comment(raw) => {
+                start_markup_line(&mut out, indent);
+                out.push_str(raw);
+                out.push('\n');
+                i += 1;
+            }
+            MarkupToken::CData(raw) => {
+                if out.is_empty() || out.ends_with('\n') {
+                    push_indent(&mut out, indent);
+                }
+                out.push_str(raw);
+                i += 1;
+            }
+            MarkupToken::Start {
+                raw,
+                self_closing: true,
+                ..
+            } => {
+                start_markup_line(&mut out, indent);
+                out.push_str(raw);
+                out.push('\n');
+                i += 1;
+            }
+            MarkupToken::Start { name, raw, .. } => {
+                let mut j = i + 1;
+                let mut inline = String::new();
+                while j < tokens.len()
+                    && matches!(tokens[j], MarkupToken::Text(_) | MarkupToken::CData(_))
+                {
+                    match &tokens[j] {
+                        MarkupToken::Text(t) => inline.push_str(t.trim()),
+                        MarkupToken::CData(c) => inline.push_str(c),
+                        _ => unreachable!(),
+                    }
+                    j += 1;
+                }
+                let matches_end = tokens.get(j).is_some_and(|token| match token {
+                    MarkupToken::End {
+                        name: end_name,
+                        raw: end_raw,
+                    } if if html {
+                        end_name.eq_ignore_ascii_case(name)
+                    } else {
+                        end_name == name
+                    } =>
+                    {
+                        inline.push_str(end_raw);
+                        true
+                    }
+                    _ => false,
+                });
+                if matches_end && !inline.is_empty() {
+                    start_markup_line(&mut out, indent);
+                    out.push_str(raw);
+                    out.push_str(&inline);
+                    out.push('\n');
+                    i = j + 1;
+                } else {
+                    start_markup_line(&mut out, indent);
+                    out.push_str(raw);
+                    out.push('\n');
+                    indent += 1;
+                    i += 1;
+                }
+            }
+            MarkupToken::End { raw, .. } => {
+                indent = indent.saturating_sub(1);
+                start_markup_line(&mut out, indent);
+                out.push_str(raw);
+                out.push('\n');
+                i += 1;
+            }
+        }
+    }
+    let result = out.trim_end_matches('\n');
+    if result.is_empty() {
+        input.to_owned()
     } else {
-        Color::BLACK.alpha(0.06)
+        result.to_owned()
     }
 }
 
@@ -154,7 +402,7 @@ fn response_header_row(index: usize, (name, value): &(String, String), p: Paint)
                 .color(p.muted())
                 .w(160.0)
                 .shrink()
-                .truncate(),
+                .wrap_anywhere(),
         )
         .child(
             text(value.clone())
@@ -163,7 +411,7 @@ fn response_header_row(index: usize, (name, value): &(String, String), p: Paint)
                 .color(p.text())
                 .grow(1.0)
                 .shrink()
-                .truncate(),
+                .wrap_anywhere(),
         )
 }
 
@@ -175,12 +423,26 @@ fn response_headers_panel(response: &ResponseView, p: Paint) -> El {
         .enumerate()
         .map(|(index, header)| response_header_row(index, header, p))
         .collect();
-    let list = col()
-        .key("response-headers-list")
-        .w_full()
-        .gap(0.0)
-        .pb(6.0)
-        .children(rows);
+    let list = if rows.is_empty() {
+        col()
+            .key("response-headers-list")
+            .w_full()
+            .px(12.0)
+            .py(12.0)
+            .child(
+                text("No response headers")
+                    .key("response-headers-empty")
+                    .font(p.description())
+                    .color(p.muted()),
+            )
+    } else {
+        col()
+            .key("response-headers-list")
+            .w_full()
+            .gap(0.0)
+            .pb(6.0)
+            .children(rows)
+    };
     let viewport = col()
         .key("response-headers-viewport")
         .w_full()
@@ -226,6 +488,7 @@ fn response_headers_panel(response: &ResponseView, p: Paint) -> El {
     let panel = col()
         .key("response-headers-panel")
         .w_full()
+        .grow(1.0)
         .min_h(0.0)
         .child(labels)
         .child(hairline(p, "response-headers-columns-divider"))
@@ -291,12 +554,14 @@ fn test_results_panel(response: &ResponseView, p: Paint) -> El {
         col().key("response-tests-list").w_full().children(rows)
     };
     surface::apply(content, p, SurfaceLevel::Card, p.m.radii.lg)
+        .grow(1.0)
+        .min_h(0.0)
 }
 
 /// A tab with an active underline and an optional count badge (Postman-style response tabs).
 fn response_tab(
     key: &'static str,
-    label: &'static str,
+    label: &str,
     active: bool,
     badge: Option<usize>,
     p: Paint,
@@ -305,14 +570,14 @@ fn response_tab(
     let ink = if active { p.text() } else { p.muted() };
     let font = if active { p.strong() } else { p.row_title() };
     let mut label_row = row()
-        .key("tab-label")
+        .key(format!("{key}-label"))
         .gap(6.0)
         .center_y()
         .child(text(label).key("label").font(font).color(ink));
     if let Some(count) = badge {
         label_row = label_row.child(
             row()
-                .key("tab-badge")
+                .key(format!("{key}-badge"))
                 .h(17.0)
                 .px(5.0)
                 .radius(4.0)
@@ -320,7 +585,7 @@ fn response_tab(
                 .center_y()
                 .child(
                     text(count.to_string())
-                        .key("tab-badge-text")
+                        .key(format!("{key}-badge-text"))
                         .font(p.meta())
                         .color(p.muted()),
                 ),
@@ -334,7 +599,7 @@ fn response_tab(
         .gap(0.0)
         .child(label_row)
         .child(
-            el().key("underline")
+            el().key(format!("{key}-underline"))
                 .mt(4.0)
                 .w_full()
                 .h(2.0)
@@ -355,71 +620,31 @@ fn response_tab(
         .on_press(on_click)
 }
 
-/// Line-numbered code viewport with JSON syntax spans.
-fn code_viewport(body: &str, json: bool, p: Paint) -> El {
-    let lines: Vec<&str> = body.split('\n').collect();
-    let total = lines.len();
+/// Read-only, syntax-highlighted code viewport backed by rune-kit's `CodeView`.
+fn code_viewport(body: &str, format: BodyFormat, p: Paint) -> El {
+    let total = body.split('\n').count();
     let visible = total.min(MAX_BODY_LINES);
-    let mut rows: Vec<El> = Vec::with_capacity(visible);
-    for (index, raw_line) in lines[..visible].iter().enumerate() {
-        let line = raw_line.trim_end_matches('\r');
-        let spans = if json {
-            json_line_spans(line, p)
-        } else {
-            Vec::new()
-        };
-        rows.push(
-            row()
-                .key(format!("response-line-{index}"))
-                .w_full()
-                .h(LINE_H)
-                .center_y()
-                .child(
-                    text((index + 1).to_string())
-                        .key(format!("response-line-no-{index}"))
-                        .w(GUTTER_W)
-                        .pr(10.0)
-                        .font(p.mono())
-                        .color(p.muted().alpha(0.75))
-                        .align(Align::End),
-                )
-                .child(
-                    el().key(format!("response-gutter-divider-{index}"))
-                        .w(1.0)
-                        .h(LINE_H - 2.0)
-                        .fill(hairline_ink(p))
-                        .a11y_hidden(),
-                )
-                .child(
-                    text(line.to_owned())
-                        .key(if index == 0 {
-                            "response-body-text".to_string()
-                        } else {
-                            format!("response-body-line-{index}")
-                        })
-                        .pl(12.0)
-                        .font(p.mono())
-                        .color(p.text())
-                        .spans(spans),
-                ),
-        );
+    let shown: Cow<'_, str> = if total > visible {
+        let head = body
+            .split('\n')
+            .take(visible)
+            .collect::<Vec<_>>()
+            .join("\n");
+        Cow::Owned(format!("{head}\n… {} more lines omitted", total - visible))
+    } else {
+        Cow::Borrowed(body)
+    };
+    let mut view = CodeView::new(&shown)
+        .plain()
+        .wrap(true)
+        .internal_scroll(false)
+        .padding(12.0, 6.0)
+        .key("response-body-code")
+        .label(format!("Response body ({})", format.label()));
+    if let Some(lang) = format.language() {
+        view = view.language(lang);
     }
-    if total > visible {
-        rows.push(
-            row()
-                .key("response-lines-truncated")
-                .w_full()
-                .h(LINE_H)
-                .pl(GUTTER_W + 12.0)
-                .center_y()
-                .child(
-                    text(format!("… {} more lines omitted", total - visible))
-                        .key("response-lines-truncated-text")
-                        .font(p.meta())
-                        .color(p.muted()),
-                ),
-        );
-    }
+    let code = view.build(p.k);
     let viewport = col()
         .key("response-body")
         .w_full()
@@ -428,7 +653,7 @@ fn code_viewport(body: &str, json: bool, p: Paint) -> El {
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
-        .children(rows);
+        .child(code);
     rune_kit::scroll_bar(p.k, "response-body-area", "response-body", viewport)
         .w_full()
         .grow(1.0)
@@ -443,6 +668,7 @@ fn active_tab_copy_text(
     formatted_body: &str,
 ) -> String {
     match tab {
+        "formatted" => formatted_body.to_owned(),
         "raw" => raw_body.to_owned(),
         "headers" => response
             .headers
@@ -496,43 +722,60 @@ pub(crate) fn response_panel(s: &PostmanState, p: Paint, _layer: &mut Vec<El>) -
         surface::apply(card, p, SurfaceLevel::Card, p.m.radii.lg)
     } else if let Some(response) = &draft.response {
         let tone = status_tone(response.status);
+        let (badge_bg, badge_ink) = match tone {
+            Tone::Success => (p.k.c.success.bg, p.k.c.success.fg),
+            Tone::Warning => (p.k.c.warning.bg, p.k.c.warning.fg),
+            Tone::Danger => (p.k.c.danger.bg, p.k.c.danger.fg),
+            Tone::Accent => (p.k.c.info.bg, p.k.c.info.fg),
+            Tone::Muted | Tone::Neutral => (p.k.c.hover, p.text()),
+        };
         let status = row()
             .key("status")
             .w_full()
+            .h(44.0)
+            .shrink()
+            .px(p.m.row_px)
             .gap(16.0)
             .center_y()
             .child(
-                text(format!("Status: {} · {}", response.status, response.reason))
+                row()
                     .key("status-code")
-                    .font(p.meta())
-                    .color(p.tone(tone)),
+                    .h(24.0)
+                    .px(10.0)
+                    .radius(p.m.radii.sm)
+                    .continuous_corners()
+                    .fill(badge_bg)
+                    .center_y()
+                    .child(
+                        text(format!("{} {}", response.status, response.reason))
+                            .key("status-code-text")
+                            .font(p.strong())
+                            .color(badge_ink)
+                            .truncate(),
+                    ),
             )
             .child(
                 text(format!("Time: {} ms", response.duration_ms))
                     .key("status-time")
                     .font(p.meta())
-                    .color(p.tone(tone)),
+                    .color(p.muted()),
             )
             .child(
                 text(format!("Size: {}", format_size(response.bytes_received)))
                     .key("status-size")
                     .font(p.meta())
-                    .color(p.tone(tone)),
+                    .color(p.muted()),
             );
 
         let raw_body = draft.response_body.text.clone();
-        let json = is_json_response(response, &raw_body);
-        let formatted_body = if s.response_pretty && json {
-            pretty_json(&raw_body)
-        } else {
-            raw_body.clone()
-        };
+        let format = detect_body_format(response, &raw_body);
+        let formatted_body = format_body(&raw_body, format, s.response_pretty);
 
         let active_tab = match s.response_body_view.as_str() {
             "raw" => "raw",
             "headers" => "headers",
             "tests" => "tests",
-            _ => "json",
+            _ => "formatted",
         };
         let tabs = row()
             .key("response-tabs")
@@ -540,12 +783,12 @@ pub(crate) fn response_panel(s: &PostmanState, p: Paint, _layer: &mut Vec<El>) -
             .gap(20.0)
             .items_center()
             .child(response_tab(
-                "response-tab-json",
-                "JSON",
-                active_tab == "json",
+                "response-tab-formatted",
+                format.label(),
+                active_tab == "formatted",
                 None,
                 p,
-                |s: &mut PostmanState| s.response_body_view = "json".to_string(),
+                |s: &mut PostmanState| s.response_body_view = "formatted".to_string(),
             ))
             .child(response_tab(
                 "response-tab-raw",
@@ -567,7 +810,7 @@ pub(crate) fn response_panel(s: &PostmanState, p: Paint, _layer: &mut Vec<El>) -
                 "response-tab-tests",
                 "Test Results",
                 active_tab == "tests",
-                None,
+                Some(response.test_results.len()),
                 p,
                 |s: &mut PostmanState| s.response_body_view = "tests".to_string(),
             ));
@@ -578,13 +821,14 @@ pub(crate) fn response_panel(s: &PostmanState, p: Paint, _layer: &mut Vec<El>) -
             _ => "Response Body",
         };
         let mut toolbar: Vec<El> = Vec::new();
-        if active_tab == "json" {
+        if active_tab == "formatted" && format.is_structured() {
             toolbar.push(
                 icon_btn(
-                    &icons::OUTLINE_SLIDERS,
+                    &icons::CODE_LINES,
                     "Toggle pretty print",
                     IconButtonVariant::GhostMuted,
                 )
+                .pressed(s.response_pretty)
                 .on_press(|s: &mut PostmanState, _: &mut Tx| {
                     s.response_pretty = !s.response_pretty;
                 })
@@ -593,16 +837,16 @@ pub(crate) fn response_panel(s: &PostmanState, p: Paint, _layer: &mut Vec<El>) -
             );
         }
         let copy_help = match active_tab {
-            "raw" => "Copy raw body",
-            "headers" => "Copy response headers",
-            "tests" => "Copy test results",
-            _ => "Copy JSON body",
+            "raw" => "Copy raw body".to_owned(),
+            "headers" => "Copy response headers".to_owned(),
+            "tests" => "Copy test results".to_owned(),
+            _ => format!("Copy {} body", format.label()),
         };
         let copy_text = active_tab_copy_text(active_tab, response, &raw_body, &formatted_body);
         toolbar.push(
             icon_btn(
                 &icons::OUTLINE_COPY,
-                copy_help,
+                &copy_help,
                 IconButtonVariant::GhostMuted,
             )
             .on_press(move |_s: &mut PostmanState, tx: &mut Tx| {
@@ -611,7 +855,7 @@ pub(crate) fn response_panel(s: &PostmanState, p: Paint, _layer: &mut Vec<El>) -
             .build(p.k)
             .key("copy-response"),
         );
-        if matches!(active_tab, "json" | "raw")
+        if matches!(active_tab, "formatted" | "raw")
             && let Some(path) = &response.body_file
         {
             let source = path.clone();
@@ -646,8 +890,8 @@ pub(crate) fn response_panel(s: &PostmanState, p: Paint, _layer: &mut Vec<El>) -
         let body: El = match active_tab {
             "headers" => response_headers_panel(response, p),
             "tests" => test_results_panel(response, p),
-            "raw" => code_viewport(&raw_body, false, p),
-            _ => code_viewport(&formatted_body, json, p),
+            "raw" => code_viewport(&raw_body, BodyFormat::Text, p),
+            _ => code_viewport(&formatted_body, format, p),
         };
         let mut content = col()
             .key("response")
@@ -715,6 +959,89 @@ mod tests {
     use super::*;
     use crate::state::TestResult;
 
+    fn response_with(content_type: &str, body: &str) -> ResponseView {
+        ResponseView {
+            status: 200,
+            reason: "OK".to_owned(),
+            body: body.to_owned(),
+            bytes_received: body.len() as u64,
+            body_file: None,
+            headers: vec![("content-type".to_owned(), content_type.to_owned())],
+            duration_ms: 12,
+            test_results: vec![],
+        }
+    }
+
+    #[test]
+    fn detects_body_format_from_content_type_and_body() {
+        assert_eq!(
+            detect_body_format(
+                &response_with("application/json; charset=utf-8", "plain"),
+                "plain"
+            ),
+            BodyFormat::Json
+        );
+        assert_eq!(
+            detect_body_format(&response_with("text/plain", "{\"a\":1}"), "{\"a\":1}"),
+            BodyFormat::Json
+        );
+        assert_eq!(
+            detect_body_format(&response_with("application/xml", "{}"), "{}"),
+            BodyFormat::Xml
+        );
+        assert_eq!(
+            detect_body_format(
+                &response_with("text/plain", "<root><a>1</a></root>"),
+                "<root><a>1</a></root>"
+            ),
+            BodyFormat::Xml
+        );
+        assert_eq!(
+            detect_body_format(&response_with("application/soap+xml", ""), ""),
+            BodyFormat::Xml
+        );
+        assert_eq!(
+            detect_body_format(&response_with("application/xhtml+xml", ""), ""),
+            BodyFormat::Html
+        );
+        assert_eq!(
+            detect_body_format(&response_with("text/html", ""), ""),
+            BodyFormat::Html
+        );
+        assert_eq!(
+            detect_body_format(
+                &response_with("text/plain", "<!DOCTYPE html><html></html>"),
+                "<!DOCTYPE html><html></html>"
+            ),
+            BodyFormat::Html
+        );
+        assert_eq!(
+            detect_body_format(&response_with("text/plain", "hello"), "hello"),
+            BodyFormat::Text
+        );
+    }
+
+    #[test]
+    fn pretty_prints_xml_and_html_without_losing_text() {
+        let xml =
+            r#"<?xml version="1.0"?><root><item id="1"><name>Alice</name></item><empty/></root>"#;
+        assert_eq!(
+            format_body(xml, BodyFormat::Xml, true),
+            "<?xml version=\"1.0\"?>\n<root>\n  <item id=\"1\">\n    <name>Alice</name>\n  </item>\n  <empty/>\n</root>"
+        );
+        assert_eq!(format_body(xml, BodyFormat::Xml, false), xml);
+
+        let html = "<html><body><p>Hi</p><br><img src=\"a.png\"></body></html>";
+        assert_eq!(
+            format_body(html, BodyFormat::Html, true),
+            "<html>\n  <body>\n    <p>Hi</p>\n    <br>\n    <img src=\"a.png\">\n  </body>\n</html>"
+        );
+        assert_eq!(
+            format_body("plain text", BodyFormat::Text, true),
+            "plain text"
+        );
+    }
+
     #[test]
     fn copy_button_follows_the_active_response_tab() {
         let response = ResponseView {
@@ -733,7 +1060,10 @@ mod tests {
         };
         let raw = "{\"a\":1}";
         let pretty = "{\n  \"a\": 1\n}";
-        assert_eq!(active_tab_copy_text("json", &response, raw, pretty), pretty);
+        assert_eq!(
+            active_tab_copy_text("formatted", &response, raw, pretty),
+            pretty
+        );
         assert_eq!(active_tab_copy_text("raw", &response, raw, pretty), raw);
         assert_eq!(
             active_tab_copy_text("headers", &response, raw, pretty),

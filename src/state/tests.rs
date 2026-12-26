@@ -175,12 +175,32 @@ fn clone_node_copies_requests_and_folders_with_new_ids() {
         .request_id_named("Get hello")
         .expect("starter request");
     let folder_id = state.active_workspace().tree[0].id();
+    {
+        let draft = state.active_draft_mut().expect("source draft");
+        draft.tests_enabled = true;
+        draft.tests = TextEdit::new("expect(response.status).to.equal(200);");
+        draft
+            .response_variables
+            .push(crate::state::ResponseVariable::new(
+                "token",
+                crate::state::ResponseVariableSource::JsonPath,
+                "$.token",
+            ));
+        draft.variable_pickers.push(anomaly_rune_ui::PickerState::new());
+    }
 
     let cloned_request = state.clone_node(get_id).expect("clone request");
     assert_ne!(cloned_request, get_id);
     assert_eq!(state.active_request_id, cloned_request);
     assert_eq!(state.active_draft().unwrap().name, "Get hello copy");
     assert_eq!(state.active_draft().unwrap().url.text, "{{base_url}}/hello");
+    assert!(state.active_draft().unwrap().tests_enabled);
+    assert_eq!(
+        state.active_draft().unwrap().tests.text,
+        "expect(response.status).to.equal(200);"
+    );
+    assert_eq!(state.active_draft().unwrap().response_variables.len(), 1);
+    assert_eq!(state.active_draft().unwrap().variable_pickers.len(), 1);
     assert_eq!(state.open_tabs.len(), 3);
 
     let cloned_folder = state.clone_node(folder_id).expect("clone folder");
