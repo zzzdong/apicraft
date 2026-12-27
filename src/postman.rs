@@ -6,8 +6,8 @@ use std::path::Path;
 use serde::Deserialize;
 
 use crate::state::{
-    ApiKeyLocation, AuthSpec, AuthType, BodyType, KvPair, MethodChoice, PostmanState, RequestDraft,
-    RequestSpec, RequestTab, ResponseVariableSpec, TreeNode,
+    ApiKeyLocation, AuthSpec, AuthType, BodyType, EnvVarRow, Environment, KvPair, MethodChoice,
+    PostmanState, RequestDraft, RequestSpec, RequestTab, ResponseVariableSpec, TreeNode, Workspace,
 };
 
 /// A parsed Postman collection item (folder or request).
@@ -17,12 +17,31 @@ pub enum PostmanItem {
     Request(Box<RequestSpec>),
 }
 
+/// Parsed Postman collection: nested items, name and collection-level variables.
+#[derive(Clone, Debug)]
+pub struct ParsedPostman {
+    pub items: Vec<PostmanItem>,
+    pub name: Option<String>,
+    pub variables: Vec<(String, String)>,
+}
+
 /// Top-level Postman collection document (subset needed for import).
 #[derive(Clone, Debug, Deserialize)]
 struct PostmanCollection {
     info: PostmanInfo,
     #[serde(default)]
     item: Vec<PostmanItemRaw>,
+    #[serde(default)]
+    variable: Vec<PostmanVariable>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct PostmanVariable {
+    key: String,
+    #[serde(default)]
+    value: String,
+    #[serde(default)]
+    disabled: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -56,6 +75,8 @@ struct PostmanRequestObject {
     body: Option<PostmanBody>,
     #[serde(default)]
     auth: Option<PostmanAuth>,
+    #[serde(default)]
+    description: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -97,9 +118,23 @@ struct PostmanBody {
     mode: Option<String>,
     raw: Option<String>,
     #[serde(default)]
+    options: Option<PostmanBodyOptions>,
+    #[serde(default)]
     urlencoded: Vec<PostmanKv>,
     #[serde(default)]
     formdata: Vec<PostmanKv>,
+}
+
+#[derive(Clone, Debug, Deserialize, Default)]
+struct PostmanBodyOptions {
+    #[serde(default)]
+    raw: Option<PostmanBodyRawOptions>,
+}
+
+#[derive(Clone, Debug, Deserialize, Default)]
+struct PostmanBodyRawOptions {
+    #[serde(default)]
+    language: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -125,19 +160,30 @@ struct PostmanAuth {
     bearer: Vec<PostmanKv>,
     #[serde(default)]
     apikey: Vec<PostmanKv>,
+    #[serde(default)]
+    digest: Vec<PostmanKv>,
 }
 
-/// Parse a Postman Collection JSON document and return its items plus the collection name.
-pub fn parse_postman_collection_with_name(
-    text: &str,
-) -> Result<(Vec<PostmanItem>, Option<String>), String> {
+/// Parse a Postman Collection JSON document (collection variables become environment variables).
+pub fn parse_postman_collection(text: &str) -> Result<ParsedPostman, String> {
     let collection: PostmanCollection = serde_json::from_str(text)
         .map_err(|err| format!("Invalid Postman collection JSON: {err}"))?;
     let items = convert_items(collection.item);
     if items.is_empty() {
         return Err("No items found in Postman collection.".to_owned());
     }
-    Ok((items, collection.info.name))
+    let mut variables = Vec::new();
+    for variable in collection.variable {
+        if variable.disabled || variable.key.trim().is_empty() {
+            continue;
+        }
+        variables.push((variable.key.trim().to_owned(), variable.value));
+    }
+    Ok(ParsedPostman {
+        items,
+        name: collection.info.name,
+        variables,
+    })
 }
 
 fn convert_items(raw_items: Vec<PostmanItemRaw>) -> Vec<PostmanItem> {
@@ -158,53 +204,99 @@ fn convert_item(raw: PostmanItemRaw) -> Option<PostmanItem> {
 
 /// Convert a raw Postman request into a canonical request spec.
 fn convert_request(raw: PostmanRequestRaw, name: String) -> RequestSpec {
-    let (method, headers, url, body, auth) = match raw {
-        PostmanRequestRaw::Url(url) => {
-            (None, Vec::new(), Some(PostmanUrl::String(url)), None, None)
-        }
-        PostmanRequestRaw::Object(obj) => (obj.method, obj.header, obj.url, obj.body, obj.auth),
+    let (method, headers_raw, url, body, auth, description) = match raw {
+        PostmanRequestRaw::Url(url) => (
+            None,
+            Vec::new(),
+            Some(PostmanUrl::String(url)),
+            None,
+            None,
+            None,
+        ),
+        PostmanRequestRaw::Object(obj) => (
+            obj.method,
+            obj.header,
+            obj.url,
+            obj.body,
+            obj.auth,
+            obj.description,
+        ),
     };
     let method = method
         .and_then(|m| MethodChoice::from_label(&m))
         .unwrap_or(MethodChoice::Get);
 
     let (url, query_params) = match url {
-        Some(PostmanUrl::String(s)) => (s, Vec::new()),
+        Some(PostmanUrl::String(s)) => {
+            let (base, pairs) = crate::state::http::take_query_params_from_url(&s);
+            let query_params = pairs
+                .into_iter()
+                .map(|(name, value)| KvPair::new(name, value))
+                .collect();
+            (base, query_params)
+        }
         Some(PostmanUrl::Object(obj)) => {
-            let mut url = obj.raw.clone().unwrap_or_default();
-            if url.is_empty() {
+            let structured: Vec<KvPair> = obj
+                .query
+                .iter()
+                .filter(|q| !q.disabled)
+                .map(|q| KvPair::new(q.key.clone(), q.value.clone()))
+                .collect();
+            let (mut base, mut query_params) = match &obj.raw {
+                Some(raw) if !raw.is_empty() => {
+                    let (base, pairs) = crate::state::http::take_query_params_from_url(raw);
+                    (
+                        base,
+                        pairs
+                            .into_iter()
+                            .map(|(name, value)| KvPair::new(name, value))
+                            .collect::<Vec<_>>(),
+                    )
+                }
+                _ => (String::new(), Vec::new()),
+            };
+            if base.is_empty() {
                 let host = obj.host.join(".");
                 let path = if obj.path.is_empty() {
                     "/".to_owned()
                 } else {
                     format!("/{}", obj.path.join("/"))
                 };
-                url = format!("{host}{path}");
+                base = format!("{host}{path}");
             }
-            let query_params: Vec<KvPair> = if url.contains('?') {
-                // `raw` already carries the query string; do not duplicate it.
-                Vec::new()
-            } else {
-                obj.query
-                    .iter()
-                    .filter(|q| !q.disabled)
-                    .map(|q| KvPair::new(q.key.clone(), q.value.clone()))
-                    .collect()
-            };
-            (url, query_params)
+            if !structured.is_empty() {
+                query_params = structured;
+            }
+            (base, query_params)
         }
         None => (String::new(), Vec::new()),
     };
 
-    let headers: Vec<KvPair> = headers
+    let headers: Vec<KvPair> = headers_raw
         .iter()
         .filter(|h| !h.disabled)
         .map(|h| KvPair::new(h.key.clone(), h.value.clone()))
         .collect();
+    let header_is_json = headers.iter().any(|h| {
+        h.name.eq_ignore_ascii_case("content-type") && h.value.to_ascii_lowercase().contains("json")
+    });
 
     let (body_type, body, params) = match body {
         Some(body) => match body.mode.as_deref() {
-            Some("raw") => (BodyType::RawText, body.raw.unwrap_or_default(), Vec::new()),
+            Some("raw") => {
+                let language_json = body
+                    .options
+                    .as_ref()
+                    .and_then(|o| o.raw.as_ref())
+                    .and_then(|r| r.language.as_deref())
+                    .is_some_and(|language| language.eq_ignore_ascii_case("json"));
+                let body_type = if language_json || header_is_json {
+                    BodyType::Json
+                } else {
+                    BodyType::RawText
+                };
+                (body_type, body.raw.unwrap_or_default(), Vec::new())
+            }
             Some("urlencoded") => {
                 let params = body
                     .urlencoded
@@ -223,11 +315,10 @@ fn convert_request(raw: PostmanRequestRaw, name: String) -> RequestSpec {
                         let mut row = KvPair::new(p.key.clone(), p.value.clone());
                         if p.field_type.as_deref() == Some("file") {
                             row.is_file = true;
+                            let src = p.src.as_ref().and_then(|v| v.as_str());
+                            row.file_path = src.map(Path::new).map(Path::to_path_buf);
                             row.file_name = Some(
-                                p.src
-                                    .as_ref()
-                                    .and_then(|v| v.as_str())
-                                    .and_then(|s| Path::new(s).file_name())
+                                src.and_then(|s| Path::new(s).file_name())
                                     .map(|n| n.to_string_lossy().into_owned())
                                     .unwrap_or_else(|| p.key.clone()),
                             );
@@ -252,7 +343,7 @@ fn convert_request(raw: PostmanRequestRaw, name: String) -> RequestSpec {
         params,
         body_type,
         body,
-        description: String::new(),
+        description: description.unwrap_or_default(),
         tags: Vec::new(),
         auth: convert_auth(auth),
         script_enabled: false,
@@ -295,13 +386,23 @@ fn convert_auth(raw: Option<PostmanAuth>) -> AuthSpec {
                     auth.api_key = kv.value.clone();
                 } else if kv.key.eq_ignore_ascii_case("value") {
                     auth.api_key_value = kv.value.clone();
+                } else if kv.key.eq_ignore_ascii_case("in") {
+                    auth.api_key_location = if kv.value.eq_ignore_ascii_case("query") {
+                        ApiKeyLocation::Query
+                    } else {
+                        ApiKeyLocation::Header
+                    };
                 }
             }
-            auth.api_key_location = ApiKeyLocation::Header;
         }
         Some("digest") => {
             auth.auth_type = AuthType::DigestAuth;
-            for kv in &raw.basic {
+            let entries = if raw.digest.is_empty() {
+                &raw.basic
+            } else {
+                &raw.digest
+            };
+            for kv in entries {
                 if kv.key.eq_ignore_ascii_case("user") || kv.key.eq_ignore_ascii_case("username") {
                     auth.username = kv.value.clone();
                 } else if kv.key.eq_ignore_ascii_case("password") {
@@ -362,14 +463,247 @@ fn build_tree_nodes(s: &mut PostmanState, items: Vec<PostmanItem>) -> Vec<TreeNo
         .collect()
 }
 
+/// Imports a parsed Postman collection, creating an environment for collection variables.
+pub fn import_parsed_postman(s: &mut PostmanState, parsed: ParsedPostman) -> (u64, String) {
+    let ParsedPostman {
+        items,
+        name,
+        variables,
+    } = parsed;
+    let display_name = name.clone().unwrap_or_default();
+    let folder_id = import_postman_items(s, items, name.clone());
+    if !variables.is_empty() {
+        let env_id = s.take_id();
+        let env_name = format!("{} variables", name.as_deref().unwrap_or("Postman").trim());
+        let vars = variables
+            .into_iter()
+            .map(|(key, value)| EnvVarRow::new(key, value))
+            .collect();
+        s.active_workspace_mut().environments.push(Environment {
+            id: env_id,
+            name: env_name,
+            vars,
+        });
+        s.active_environment_id = Some(env_id);
+    }
+    (folder_id, display_name)
+}
+
 /// Import a Postman Collection from a file path.
 pub fn import_postman_file(s: &mut PostmanState, path: &Path) -> Result<(u64, String), String> {
     let text = std::fs::read_to_string(path)
         .map_err(|err| format!("Read Postman collection file '{path:?}': {err}"))?;
-    let (items, name) = parse_postman_collection_with_name(&text)?;
-    let display_name = name.clone().unwrap_or_default();
-    let folder_id = import_postman_items(s, items, name);
-    Ok((folder_id, display_name))
+    let parsed = parse_postman_collection(&text)?;
+    Ok(import_parsed_postman(s, parsed))
+}
+
+/// Exports a workspace as a Postman Collection v2.1 JSON document.
+pub fn export_workspace_collection(workspace: &Workspace) -> Result<String, String> {
+    let items: Vec<serde_json::Value> = workspace.tree.iter().map(export_node).collect::<Vec<_>>();
+    let mut info = serde_json::Map::new();
+    info.insert(
+        "name".to_owned(),
+        serde_json::Value::String(workspace.name.clone()),
+    );
+    info.insert(
+        "schema".to_owned(),
+        serde_json::Value::String(
+            "https://schema.getpostman.com/json/collection/v2.1.0/collection.json".to_owned(),
+        ),
+    );
+    let document = serde_json::json!({
+        "info": serde_json::Value::Object(info),
+        "item": items,
+    });
+    serde_json::to_string_pretty(&document).map_err(|err| err.to_string())
+}
+
+fn export_node(node: &TreeNode) -> serde_json::Value {
+    match node {
+        TreeNode::Folder { name, children, .. } => serde_json::json!({
+            "name": name,
+            "item": children.iter().map(export_node).collect::<Vec<_>>(),
+        }),
+        TreeNode::Request { name, draft, .. } => export_request(name, &draft.to_spec()),
+    }
+}
+
+fn export_url(spec: &RequestSpec) -> serde_json::Value {
+    let query: Vec<&KvPair> = spec.query_params.iter().filter(|p| p.is_named()).collect();
+    let mut raw = spec.url.trim().to_owned();
+    if !query.is_empty() {
+        let separator = if raw.contains('?') {
+            if raw.ends_with('?') || raw.ends_with('&') {
+                ""
+            } else {
+                "&"
+            }
+        } else {
+            "?"
+        };
+        raw.push_str(separator);
+        let joined = query
+            .iter()
+            .map(|p| format!("{}={}", p.name.trim(), p.value))
+            .collect::<Vec<_>>()
+            .join("&");
+        raw.push_str(&joined);
+    }
+    let query_json: Vec<serde_json::Value> = query
+        .iter()
+        .map(|p| {
+            serde_json::json!({
+                "key": p.name.trim(),
+                "value": p.value,
+            })
+        })
+        .collect();
+    let mut url = serde_json::json!({
+        "raw": raw,
+        "query": query_json,
+    });
+    if let Some((_, rest)) = raw.split_once("://") {
+        let (authority, path_and_query) = rest.split_once('/').unwrap_or((rest, ""));
+        if let Some((host, port)) = authority.split_once(':') {
+            url["host"] = serde_json::json!(host.split('.').collect::<Vec<_>>());
+            url["port"] = serde_json::json!(port);
+        } else if !authority.is_empty() && !authority.contains("{{") {
+            url["host"] = serde_json::json!(authority.split('.').collect::<Vec<_>>());
+        }
+        if !path_and_query.is_empty() {
+            let path = path_and_query
+                .split('?')
+                .next()
+                .unwrap_or("")
+                .split('/')
+                .filter(|segment| !segment.is_empty())
+                .collect::<Vec<_>>();
+            url["path"] = serde_json::json!(path);
+        }
+    }
+    url
+}
+
+fn export_request(name: &str, spec: &RequestSpec) -> serde_json::Value {
+    let headers: Vec<serde_json::Value> = spec
+        .headers
+        .iter()
+        .filter(|h| h.is_named())
+        .map(|h| {
+            serde_json::json!({
+                "key": h.name.trim(),
+                "value": h.value,
+                "type": "text",
+            })
+        })
+        .collect();
+
+    let mut request = serde_json::Map::new();
+    request.insert(
+        "method".to_owned(),
+        serde_json::Value::String(spec.method.label().to_owned()),
+    );
+    request.insert("header".to_owned(), serde_json::Value::Array(headers));
+    request.insert("url".to_owned(), export_url(spec));
+    if !spec.description.trim().is_empty() {
+        request.insert(
+            "description".to_owned(),
+            serde_json::Value::String(spec.description.clone()),
+        );
+    }
+    if spec.body_sends() {
+        let body = match spec.body_type {
+            BodyType::Json | BodyType::RawText | BodyType::None => {
+                let language = if spec.body_type == BodyType::Json {
+                    "json"
+                } else {
+                    "text"
+                };
+                serde_json::json!({
+                    "mode": "raw",
+                    "raw": spec.body,
+                    "options": { "raw": { "language": language } },
+                })
+            }
+            BodyType::UrlEncoded => {
+                let urlencoded: Vec<serde_json::Value> = spec
+                    .params
+                    .iter()
+                    .filter(|p| p.is_named())
+                    .map(|p| {
+                        serde_json::json!({
+                            "key": p.name.trim(),
+                            "value": p.value,
+                            "type": "text",
+                        })
+                    })
+                    .collect();
+                serde_json::json!({ "mode": "urlencoded", "urlencoded": urlencoded })
+            }
+            BodyType::MultipartForm => {
+                let formdata: Vec<serde_json::Value> = spec
+                    .params
+                    .iter()
+                    .filter(|p| p.is_named())
+                    .map(|p| {
+                        if p.is_file {
+                            serde_json::json!({
+                                "key": p.name.trim(),
+                                "type": "file",
+                                "src": p.file_path.as_ref().map(|path| path.to_string_lossy().to_string()).unwrap_or_default(),
+                            })
+                        } else {
+                            serde_json::json!({
+                                "key": p.name.trim(),
+                                "value": p.value,
+                                "type": "text",
+                            })
+                        }
+                    })
+                    .collect();
+                serde_json::json!({ "mode": "formdata", "formdata": formdata })
+            }
+        };
+        request.insert("body".to_owned(), body);
+    }
+    let auth = match spec.auth.auth_type {
+        AuthType::None => None,
+        AuthType::BasicAuth => Some(serde_json::json!({
+            "type": "basic",
+            "basic": [
+                { "key": "username", "value": spec.auth.username, "type": "string" },
+                { "key": "password", "value": spec.auth.password, "type": "string" },
+            ],
+        })),
+        AuthType::BearerToken => Some(serde_json::json!({
+            "type": "bearer",
+            "bearer": [
+                { "key": "token", "value": spec.auth.token, "type": "string" },
+            ],
+        })),
+        AuthType::ApiKey => Some(serde_json::json!({
+            "type": "apikey",
+            "apikey": [
+                { "key": "key", "value": spec.auth.api_key, "type": "string" },
+                { "key": "value", "value": spec.auth.api_key_value, "type": "string" },
+                { "key": "in", "value": match spec.auth.api_key_location { ApiKeyLocation::Query => "query", ApiKeyLocation::Header => "header" }, "type": "string" },
+            ],
+        })),
+        AuthType::DigestAuth => Some(serde_json::json!({
+            "type": "digest",
+            "digest": [
+                { "key": "username", "value": spec.auth.username, "type": "string" },
+                { "key": "password", "value": spec.auth.password, "type": "string" },
+            ],
+        })),
+    };
+    if let Some(auth) = auth {
+        request.insert("auth".to_owned(), auth);
+    }
+    serde_json::json!({
+        "name": name,
+        "request": serde_json::Value::Object(request),
+    })
 }
 
 #[cfg(test)]
@@ -416,8 +750,8 @@ mod tests {
   ]
 }
 "#;
-        let items = parse_postman_collection_with_name(json)
-            .map(|(items, _)| items)
+        let items = parse_postman_collection(json)
+            .map(|parsed| parsed.items)
             .expect("parse postman collection");
         assert_eq!(items.len(), 2);
 
@@ -437,7 +771,7 @@ mod tests {
             PostmanItem::Request(req) => {
                 assert_eq!(req.name, "Create User");
                 assert_eq!(req.method, MethodChoice::Post);
-                assert_eq!(req.body_type, BodyType::RawText);
+                assert_eq!(req.body_type, BodyType::Json);
                 assert_eq!(req.body, "{\"name\":\"john\"}");
             }
             _ => panic!("expected request"),
@@ -472,8 +806,8 @@ mod tests {
   ]
 }
 "#;
-        let items = parse_postman_collection_with_name(json)
-            .map(|(items, _)| items)
+        let items = parse_postman_collection(json)
+            .map(|parsed| parsed.items)
             .expect("parse postman collection");
         assert_eq!(items.len(), 1);
 
@@ -503,7 +837,7 @@ mod tests {
   "item": []
 }
 "#;
-        let result = parse_postman_collection_with_name(json).map(|(items, _)| items);
+        let result = parse_postman_collection(json).map(|parsed| parsed.items);
         assert!(result.is_err());
         assert_eq!(result.unwrap_err(), "No items found in Postman collection.");
     }
@@ -530,8 +864,8 @@ mod tests {
   ]
 }
 "#;
-        let items = parse_postman_collection_with_name(json)
-            .map(|(items, _)| items)
+        let items = parse_postman_collection(json)
+            .map(|parsed| parsed.items)
             .expect("parse postman collection");
         match &items[0] {
             PostmanItem::Request(req) => {
@@ -565,8 +899,8 @@ mod tests {
   ]
 }
 "#;
-        let items = parse_postman_collection_with_name(json)
-            .map(|(items, _)| items)
+        let items = parse_postman_collection(json)
+            .map(|parsed| parsed.items)
             .expect("parse postman collection");
         match &items[0] {
             PostmanItem::Request(req) => {
@@ -608,8 +942,8 @@ mod tests {
   ]
 }
 "#;
-        let items = parse_postman_collection_with_name(json)
-            .map(|(items, _)| items)
+        let items = parse_postman_collection(json)
+            .map(|parsed| parsed.items)
             .expect("parse realistic postman collection");
         match &items[0] {
             PostmanItem::Request(req) => {

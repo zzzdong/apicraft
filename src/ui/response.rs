@@ -28,6 +28,19 @@ fn save_response(source: PathBuf, tx: &mut Tx) {
     });
 }
 
+fn save_response_text(text: String, tx: &mut Tx) {
+    let options = FileDialogOptions {
+        title: "Save response body".to_owned(),
+        file_name: Some("response.txt".to_owned()),
+        ..FileDialogOptions::default()
+    };
+    tx.save_file(options, move |_s: &mut PostmanState, result, _tx| {
+        if let Ok(Some(dest)) = result {
+            std::fs::write(&dest, text.as_bytes()).ok();
+        }
+    });
+}
+
 fn format_size(bytes: u64) -> String {
     if bytes < 1024 {
         format!("{bytes} B")
@@ -849,19 +862,25 @@ pub(crate) fn response_panel(s: &PostmanState, p: Paint, _layer: &mut Vec<El>) -
             .build(p.k)
             .key("copy-response"),
         );
-        if matches!(active_tab, ResponseTab::Formatted | ResponseTab::Raw)
-            && let Some(path) = &response.body_file
-        {
-            let source = path.clone();
+        if matches!(active_tab, ResponseTab::Formatted | ResponseTab::Raw) {
+            let source_file = response.body_file.clone();
+            let inline_text = if active_tab == ResponseTab::Raw {
+                raw_body.clone()
+            } else {
+                formatted_body.clone()
+            };
             toolbar.push(
                 icon_btn(
                     &icons::DOWNLOAD,
                     "Save response body to file",
                     IconButtonVariant::GhostMuted,
                 )
-                .on_press(move |_s: &mut PostmanState, tx: &mut Tx| {
-                    save_response(source.clone(), tx);
-                })
+                .on_press(
+                    move |_s: &mut PostmanState, tx: &mut Tx| match &source_file {
+                        Some(source) => save_response(source.clone(), tx),
+                        None => save_response_text(inline_text.clone(), tx),
+                    },
+                )
                 .build(p.k)
                 .key("save-response"),
             );

@@ -8,6 +8,7 @@ mod curl;
 mod net;
 mod openapi;
 mod postman;
+mod runner;
 mod state;
 mod store;
 #[cfg(test)]

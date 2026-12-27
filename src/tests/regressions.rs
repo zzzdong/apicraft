@@ -258,12 +258,14 @@ fn codegen_target_picker_exposes_all_targets_and_drives_generate_button() {
     rt.click("generate-code");
     rt.frame(0.0);
     match &rt.state.dialog {
-        Some(Dialog::Message { title, body }) => {
-            assert!(title.contains("Go"), "{title}");
-            assert!(body.contains("http.NewRequest"), "{body}");
+        Some(Dialog::CodeGen { target, code }) => {
+            assert_eq!(*target, CodeGenTarget::Go);
+            assert!(code.contains("http.NewRequest"), "{code}");
         }
         _ => panic!("expected generated code dialog"),
     }
+    assert!(rt.find("codegen-dialog").is_some());
+    assert!(rt.find("codegen-copy").is_some());
 }
 
 #[test]
@@ -393,10 +395,9 @@ fn openapi_and_postman_imports_populate_the_collection_tree() {
   ]
 }
 "#;
-    let (items, name) =
-        crate::postman::parse_postman_collection_with_name(postman_json).expect("parse postman");
-    assert_eq!(name.as_deref(), Some("Postman Sample"));
-    let folder_id = crate::postman::import_postman_items(&mut rt.state, items, name);
+    let parsed = crate::postman::parse_postman_collection(postman_json).expect("parse postman");
+    assert_eq!(parsed.name.as_deref(), Some("Postman Sample"));
+    let folder_id = crate::postman::import_postman_items(&mut rt.state, parsed.items, parsed.name);
     let folder = rt
         .state
         .active_workspace()
@@ -457,4 +458,117 @@ fn settings_draft_rejects_invalid_mtls_pairing() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn postman_export_roundtrips_collection_requests() {
+    let mut state = PostmanState::default();
+    let post_id = state.request_id_named("Post echo").unwrap();
+    state.open_request(post_id);
+    {
+        let draft = state.active_draft_mut().unwrap();
+        draft.url = TextEdit::new("{{base_url}}/items");
+        draft.query_params = vec![
+            HeaderRow::new("page", "2"),
+            HeaderRow::new("q", "hello world"),
+        ];
+        draft.body_type = BodyType::Json;
+        draft.body = TextEdit::new("{\"name\":\"john\"}");
+        draft.headers = vec![
+            HeaderRow::new("X-Trace", "1"),
+            HeaderRow::new("Content-Type", "application/json"),
+        ];
+        draft.auth.auth_type = crate::state::AuthType::BearerToken;
+        draft.auth.token = TextEdit::new("{{token}}");
+        draft.description = TextEdit::new("Create item");
+    }
+    let json = crate::postman::export_workspace_collection(state.active_workspace()).unwrap();
+    let document: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(
+        document["info"]["schema"],
+        "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+    );
+    assert_eq!(document["info"]["name"], "Default");
+
+    let parsed = crate::postman::parse_postman_collection(&json).expect("parse exported");
+    let mut target = PostmanState::default();
+    let (folder_id, name) = crate::postman::import_parsed_postman(&mut target, parsed);
+    assert_eq!(name, "Default");
+    let imported = target
+        .active_workspace()
+        .tree
+        .iter()
+        .find(|node| node.id() == folder_id)
+        .expect("imported folder");
+    let crate::state::TreeNode::Folder { children, .. } = imported else {
+        panic!("expected folder");
+    };
+    let crate::state::TreeNode::Folder {
+        children: requests, ..
+    } = &children[0]
+    else {
+        panic!("expected nested starter folder");
+    };
+    let crate::state::TreeNode::Request { draft, .. } = requests
+        .iter()
+        .find(|node| node.name() == "Post echo")
+        .expect("Post echo roundtripped")
+    else {
+        panic!("expected request");
+    };
+    assert_eq!(draft.url.text, "{{base_url}}/items");
+    let query: Vec<(String, String)> = draft
+        .query_params
+        .iter()
+        .filter(|row| !row.name.text.is_empty())
+        .map(|row| (row.name.text.clone(), row.value.text.clone()))
+        .collect();
+    assert_eq!(
+        query,
+        vec![
+            ("page".to_owned(), "2".to_owned()),
+            ("q".to_owned(), "hello world".to_owned()),
+        ]
+    );
+    assert_eq!(draft.body_type, BodyType::Json);
+    assert_eq!(draft.body.text, "{\"name\":\"john\"}");
+    assert_eq!(draft.auth.auth_type, crate::state::AuthType::BearerToken);
+    assert_eq!(draft.auth.token.text, "{{token}}");
+    assert_eq!(draft.description.text, "Create item");
+    assert!(draft.headers.iter().any(|h| h.name.text == "X-Trace"));
+}
+
+#[test]
+fn postman_import_maps_collection_variables_to_environment() {
+    let json = r#"
+{
+  "info": { "name": "Variables API", "schema": "v2.1" },
+  "variable": [
+    { "key": "baseUrl", "value": "https://api.example.com" },
+    { "key": "disabled_var", "value": "nope", "disabled": true }
+  ],
+  "item": [
+    {
+      "name": "List",
+      "request": { "method": "GET", "url": "{{baseUrl}}/items" }
+    }
+  ]
+}
+"#;
+    let parsed = crate::postman::parse_postman_collection(json).expect("parse");
+    assert_eq!(
+        parsed.variables,
+        vec![("baseUrl".to_owned(), "https://api.example.com".to_owned())]
+    );
+    let mut state = PostmanState::default();
+    let before_envs = state.active_workspace().environments.len();
+    let (folder_id, _) = crate::postman::import_parsed_postman(&mut state, parsed);
+    assert!(folder_id > 0);
+    let envs = &state.active_workspace().environments;
+    assert_eq!(envs.len(), before_envs + 1);
+    let created = envs.last().unwrap();
+    assert_eq!(created.name, "Variables API variables");
+    assert!(state.active_environment_id == Some(created.id));
+    let vars = state.active_environment_vars();
+    assert!(vars.contains(&("baseUrl".to_owned(), "https://api.example.com".to_owned())));
 }

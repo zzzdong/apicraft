@@ -78,6 +78,19 @@ pub(crate) fn app_bar(s: &PostmanState, p: Paint, layer: &mut Vec<El>) -> El {
                 )
                 .child(
                     icon_btn(
+                        &icons::OUTLINE_COOKIE,
+                        "Manage cookies",
+                        IconButtonVariant::GhostMuted,
+                    )
+                    .on_press(|s: &mut PostmanState, tx: &mut Tx| {
+                        s.dialog = Some(Dialog::Cookies);
+                        tx.instant();
+                    })
+                    .build(p.k)
+                    .key("open-cookies"),
+                )
+                .child(
+                    icon_btn(
                         &icons::SETTINGS_GEAR,
                         "Settings (proxy / SSL)",
                         IconButtonVariant::GhostMuted,
@@ -91,10 +104,7 @@ pub(crate) fn app_bar(s: &PostmanState, p: Paint, layer: &mut Vec<El>) -> El {
                         .on_press(|s: &mut PostmanState, tx: &mut Tx| {
                             let target = s.codegen_target;
                             let code = generate_code(s, target);
-                            s.dialog = Some(Dialog::Message {
-                                title: format!("Generated code ({})", target.label()),
-                                body: code,
-                            });
+                            s.dialog = Some(Dialog::CodeGen { target, code });
                             tx.instant();
                         })
                         .build(p.k)

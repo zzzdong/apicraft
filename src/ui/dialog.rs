@@ -404,6 +404,308 @@ fn history_panel(s: &PostmanState, p: Paint) -> El {
         .build(p)
 }
 
+fn codegen_panel(target: crate::codegen::CodeGenTarget, code: &str, p: Paint) -> El {
+    let output = TextArea::new(&TextEdit::new(code))
+        .rows(16)
+        .width(None)
+        .read_only(true)
+        .label(format!("Generated code ({})", target.label()))
+        .build(p.k)
+        .key("codegen-output");
+    let body = col()
+        .key("codegen-body")
+        .w_full()
+        .gap(8.0)
+        .child(
+            text("Switch the target language with the picker in the top bar, then generate again.")
+                .key("codegen-hint")
+                .font(p.description())
+                .color(p.muted()),
+        )
+        .child(output);
+    let code_owned = code.to_owned();
+    let copy = Button::new("Copy code")
+        .tone(ButtonTone::Primary)
+        .key("codegen-copy")
+        .on_press(move |_s: &mut PostmanState, tx: &mut Tx| {
+            tx.copy(code_owned.clone());
+        })
+        .build(p);
+    let close = Button::new("Close")
+        .key("dialog-close")
+        .on_press(|s: &mut PostmanState| s.dialog = None)
+        .build(p);
+    ModalPanel::new(
+        "codegen-dialog",
+        format!("Generated code ({})", target.label()),
+        ModalWidth::Wide,
+    )
+    .body(body)
+    .button(close)
+    .button(copy)
+    .build(p)
+}
+
+fn cookies_panel(s: &PostmanState, p: Paint) -> El {
+    let jar = &s.cookie_jar;
+    let content = if jar.cookies.is_empty() {
+        col()
+            .key("cookies-empty")
+            .w_full()
+            .px(12.0)
+            .py(24.0)
+            .items_center()
+            .child(
+                text("No cookies stored")
+                    .key("cookies-empty-text")
+                    .font(p.row_title())
+                    .color(p.muted()),
+            )
+            .child(
+                text("Cookies set by responses are stored automatically and sent on matching requests.")
+                    .key("cookies-empty-desc")
+                    .font(p.description())
+                    .color(p.faint()),
+            )
+    } else {
+        let rows: Vec<El> = jar
+            .cookies
+            .iter()
+            .enumerate()
+            .map(|(index, cookie)| {
+                let mut flags: Vec<String> = Vec::new();
+                if cookie.secure {
+                    flags.push("Secure".to_owned());
+                }
+                if cookie.http_only {
+                    flags.push("HttpOnly".to_owned());
+                }
+                if let Some(max_age) = cookie.max_age {
+                    flags.push(format!("Max-Age={max_age}"));
+                }
+                let flags_text = flags.join(" · ");
+                row()
+                    .key(format!("cookie-row-{index}"))
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .px(8.0)
+                    .py(5.0)
+                    .child(
+                        col()
+                            .key(format!("cookie-details-{index}"))
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(
+                                text(format!("{} = {}", cookie.name, cookie.value))
+                                    .key(format!("cookie-pair-{index}"))
+                                    .font(p.mono())
+                                    .color(p.text())
+                                    .truncate(),
+                            )
+                            .child(
+                                text(format!(
+                                    "{}{} · {}{}",
+                                    cookie.domain,
+                                    cookie.path,
+                                    if flags_text.is_empty() { "" } else { " · " },
+                                    flags_text
+                                ))
+                                .key(format!("cookie-scope-{index}"))
+                                .font(p.meta())
+                                .color(p.muted())
+                                .truncate(),
+                            ),
+                    )
+                    .child(
+                        icon_btn(
+                            &icons::TRASH,
+                            "Delete cookie",
+                            IconButtonVariant::GhostDanger,
+                        )
+                        .on_press(move |s: &mut PostmanState, tx: &mut Tx| {
+                            if index < s.cookie_jar.cookies.len() {
+                                s.cookie_jar.cookies.remove(index);
+                            }
+                            tx.instant();
+                        })
+                        .build(p.k)
+                        .key(format!("cookie-delete-{index}")),
+                    )
+            })
+            .collect();
+        col().key("cookies-list").w_full().gap(0.0).children(rows)
+    };
+    let body = col()
+        .key("cookies-body")
+        .w_full()
+        .gap(8.0)
+        .child(
+            text(format!("{} stored cookies", jar.cookies.len()))
+                .key("cookies-count")
+                .font(p.meta())
+                .color(p.muted()),
+        )
+        .child(content);
+    let clear = Button::new("Clear all")
+        .tone(ButtonTone::Danger)
+        .key("cookies-clear")
+        .disabled(jar.cookies.is_empty())
+        .on_press(|s: &mut PostmanState, tx: &mut Tx| {
+            s.cookie_jar.cookies.clear();
+            tx.instant();
+        })
+        .build(p);
+    let close = Button::new("Close")
+        .tone(ButtonTone::Primary)
+        .key("dialog-close")
+        .on_press(|s: &mut PostmanState| s.dialog = None)
+        .build(p);
+    ModalPanel::new("cookies-dialog", "Cookies", ModalWidth::Wide)
+        .body(body)
+        .button(clear)
+        .button(close)
+        .build(p)
+}
+
+fn runner_panel(title: &str, summary: Option<&crate::runner::RunSummary>, p: Paint) -> El {
+    let Some(summary) = summary else {
+        let body = col()
+            .key("runner-running")
+            .w_full()
+            .gap(8.0)
+            .px(12.0)
+            .py(16.0)
+            .child(
+                text("Running collection…")
+                    .key("runner-running-title")
+                    .font(p.row_title())
+                    .color(p.text()),
+            )
+            .child(
+                text("Requests run in order with the active environment and extracted variables.")
+                    .key("runner-running-desc")
+                    .font(p.description())
+                    .color(p.muted()),
+            );
+        return ModalPanel::new("runner-dialog", title, ModalWidth::Wide)
+            .body(body)
+            .button(
+                Button::new("Close")
+                    .key("dialog-close")
+                    .on_press(|s: &mut PostmanState| s.dialog = None)
+                    .build(p),
+            )
+            .build(p);
+    };
+    let rows: Vec<El> = summary
+        .results
+        .iter()
+        .enumerate()
+        .map(|(index, result)| {
+            let (mark, tone) = if result.passed() {
+                ("✓", anomaly_rune_ui::Tone::Success)
+            } else {
+                ("✗", anomaly_rune_ui::Tone::Danger)
+            };
+            let status_text = match result.status {
+                Some(status) => format!("{status}"),
+                None => "ERR".to_owned(),
+            };
+            let tests_text = if result.tests.is_empty() {
+                String::new()
+            } else {
+                let passed = result.tests.iter().filter(|t| t.passed).count();
+                format!(" · {passed}/{} tests", result.tests.len())
+            };
+            let detail = result.error.clone().unwrap_or_else(|| {
+                let failed_test = result.tests.iter().find(|t| !t.passed);
+                match failed_test {
+                    Some(test) => test
+                        .error
+                        .clone()
+                        .map(|err| format!("{}: {err}", test.name))
+                        .unwrap_or_else(|| test.name.clone()),
+                    None => String::new(),
+                }
+            });
+            row()
+                .key(format!("runner-result-{index}"))
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .px(8.0)
+                .py(5.0)
+                .child(
+                    text(mark)
+                        .key(format!("runner-result-mark-{index}"))
+                        .font(p.mono())
+                        .color(p.tone(tone)),
+                )
+                .child(
+                    text(result.method.clone())
+                        .key(format!("runner-result-method-{index}"))
+                        .font(p.meta())
+                        .color(p.muted()),
+                )
+                .child(
+                    text(result.name.clone())
+                        .key(format!("runner-result-name-{index}"))
+                        .font(p.row_title())
+                        .color(p.text())
+                        .grow(1.0)
+                        .shrink()
+                        .truncate(),
+                )
+                .child(
+                    text(format!(
+                        "{status_text} · {} ms{tests_text}",
+                        result.duration_ms
+                    ))
+                    .key(format!("runner-result-meta-{index}"))
+                    .font(p.meta())
+                    .color(p.muted()),
+                )
+                .children((!detail.is_empty()).then(|| {
+                    text(detail)
+                        .key(format!("runner-result-detail-{index}"))
+                        .font(p.description())
+                        .color(p.tone(tone))
+                        .shrink()
+                        .truncate()
+                }))
+        })
+        .collect();
+    let body = col()
+        .key("runner-body")
+        .w_full()
+        .gap(6.0)
+        .child(
+            text(format!(
+                "{} requests · {} passed · {} failed · {} ms",
+                summary.results.len(),
+                summary.passed(),
+                summary.failed(),
+                summary.duration_ms
+            ))
+            .key("runner-summary")
+            .font(p.meta())
+            .color(p.muted()),
+        )
+        .child(col().key("runner-results").w_full().gap(0.0).children(rows));
+    ModalPanel::new("runner-dialog", title, ModalWidth::Wide)
+        .body(body)
+        .button(
+            Button::new("Close")
+                .tone(ButtonTone::Primary)
+                .key("dialog-close")
+                .on_press(|s: &mut PostmanState| s.dialog = None)
+                .build(p),
+        )
+        .build(p)
+}
+
 pub(crate) fn dialog_overlay(s: &PostmanState, p: Paint, layer: &mut Vec<El>) {
     let Some(dialog) = &s.dialog else {
         return;
@@ -617,6 +919,9 @@ pub(crate) fn dialog_overlay(s: &PostmanState, p: Paint, layer: &mut Vec<El>) {
                 .build(p)
         }
         Dialog::History => history_panel(s, p),
+        Dialog::CodeGen { target, code } => codegen_panel(*target, code, p),
+        Dialog::Cookies => cookies_panel(s, p),
+        Dialog::Runner { title } => runner_panel(title, s.runner_summary.as_ref(), p),
     };
 
     ModalSheet::new("dialog-sheet", panel)

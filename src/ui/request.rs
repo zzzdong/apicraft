@@ -128,16 +128,24 @@ pub(crate) fn request_bar(s: &PostmanState, p: Paint, layer: &mut Vec<El>) -> El
     .build(p.k)
     .key("open-curl");
 
-    let send = Button::new(if draft.in_flight {
-        "Sending…"
+    let send = if draft.in_flight {
+        Button::new("Cancel")
+            .tone(ButtonTone::Danger)
+            .key("cancel-request")
+            .on_press(|s: &mut PostmanState, tx: &mut Tx| {
+                if let Some(draft) = s.active_draft_mut() {
+                    draft.cancel.cancel();
+                }
+                tx.instant();
+            })
+            .build(p)
     } else {
-        "Send"
-    })
-    .tone(ButtonTone::Primary)
-    .key("send")
-    .disabled(draft.in_flight)
-    .on_press(|s: &mut PostmanState, tx: &mut Tx| s.send_active(tx))
-    .build(p);
+        Button::new("Send")
+            .tone(ButtonTone::Primary)
+            .key("send")
+            .on_press(|s: &mut PostmanState, tx: &mut Tx| s.send_active(tx))
+            .build(p)
+    };
 
     let bar = row()
         .key("request-bar")
@@ -289,7 +297,7 @@ fn kv_panel(p: Paint, cfg: &KvPanelConfig, rows: &[HeaderRow]) -> El {
                     icon_btn(&icons::PLUS, "Add parameter", IconButtonVariant::GhostMuted)
                         .on_press(move |s: &mut PostmanState, _: &mut Tx| add_row(s))
                         .build(p.k)
-                        .key(format!("add-{singular}")),
+                        .key(format!("add-{singular}-row")),
                 ),
         );
     }
@@ -1058,16 +1066,18 @@ pub(crate) fn request_tabs(s: &PostmanState, p: Paint) -> El {
             })
             .build(p.k)
             .key("add-header"),
-        RequestTab::Params => {
-            icon_btn(&icons::PLUS, "Add parameter", IconButtonVariant::GhostMuted)
-                .on_press(|s: &mut PostmanState, _: &mut Tx| {
-                    if let Some(draft) = s.active_draft_mut() {
-                        draft.add_param();
-                    }
-                })
-                .build(p.k)
-                .key("add-param")
-        }
+        RequestTab::Params => icon_btn(
+            &icons::ARROW_LEFT,
+            "Import query parameters from URL",
+            IconButtonVariant::GhostMuted,
+        )
+        .on_press(|s: &mut PostmanState, _: &mut Tx| {
+            if let Some(draft) = s.active_draft_mut() {
+                draft.import_query_params_from_url();
+            }
+        })
+        .build(p.k)
+        .key("import-query-from-url"),
         RequestTab::Body => caption(p, "JSON · Form · Raw text"),
         RequestTab::Script => caption(p, "rune-psychoscript · 250 ms · 64 MiB"),
         RequestTab::Auth => caption(p, "Basic Auth · Bearer Token · API Key · Digest Auth"),

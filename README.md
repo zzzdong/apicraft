@@ -2,23 +2,23 @@
 
 A modern HTTP client for API testing and debugging, built on **Rune**, **anomaly-rune-ui**, **tokio** and **hyper**.
 
-![APICraft screenshot](docs/screenshot.png)
-
 ## Features
 
 - **HTTP requests**: GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS, TRACE, CONNECT via hyper
 - **Body types**: none, `application/x-www-form-urlencoded`, `multipart/form-data`, `application/json`, plain text
-- **Params tab**: URL query parameters, always appended to the request URL
+- **Params tab**: URL query parameters appended to the request, plus one-click import of inline `?query` parameters from the URL
 - **Pre-request scripts**: Sandboxed rune-psychoscript VM with `setHeader`, `setQuery`, `getEnv` (250 ms CPU / 64 MiB memory limits)
-- **Environment variables**: `{{name}}` substitution in URL, headers and body
+- **Environment variables**: `{{name}}` substitution in URL, headers and body, plus dynamic variables `{{$timestamp}}`, `{{$isoTimestamp}}`, `{{$guid}}`, `{{$randomInt}}`
 - **Proxy**: System environment (`HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`), direct, or custom HTTP proxy with CONNECT tunneling for HTTPS
-- **TLS**: Native root certificates via rustls, with optional opt-in SSL error ignoring
-- **Timeouts & limits**: Connect timeout, request timeout, in-memory body limit, max response size cap; large bodies stream to disk
+- **TLS**: Native root certificates via rustls, with optional opt-in SSL error ignoring and mTLS client certificates
+- **Timeouts & limits**: Connect timeout, request timeout, in-memory body limit, max response size cap; large bodies stream to disk; cancel in-flight requests
 - **cURL**: Import from cURL commands and export requests as cURL
-- **Collections**: Import OpenAPI 3.x / Swagger 2.0 (JSON/YAML) and Postman Collection v2.1; generate code snippets for cURL, Python, Node.js and Go
-- **Workspaces**: Multiple workspaces with request folders, environments, import/export JSON
-- **Auto-save**: State is automatically persisted to disk
-- **Request tabs**: Multiple concurrent requests, each with independent in-flight state
+- **Collections & runner**: Import OpenAPI 3.x / Swagger 2.0 (JSON/YAML) and Postman Collection v2.1; export workspaces as Postman Collection v2.1; run a folder as a collection runner with shared variables/cookies and test results
+- **Code generation**: cURL, Python (requests), Node.js (fetch), Go (net/http), PowerShell, Java (HttpClient), C# (HttpClient), Rust (reqwest) in a copyable dialog
+- **Cookies**: Persistent cookie jar with a manager dialog to inspect and delete cookies
+- **Workspaces**: Multiple workspaces with request folders, collection search, environment editing, history, import/export JSON
+- **Auto-save**: State, cookies and history are automatically persisted to disk
+- **Request tabs**: Multiple concurrent requests, each with independent in-flight state; keyboard shortcuts (Ctrl/Cmd+Enter send, Ctrl/Cmd+N new request, Ctrl/Cmd+W close tab)
 
 ## Building
 
@@ -60,14 +60,17 @@ cargo test
 ## Project Structure
 
 ```
+docs/
+  ROADMAP.md      # Project plan, gap analysis and milestones
 src/
   main.rs         # Application entry
-  app.rs          # Scenes, lifecycle, root view
-  codegen.rs      # Code generation (cURL, Python, Node.js, Go)
+  app.rs          # Scenes, lifecycle, root view, keyboard shortcuts
+  codegen/        # Per-language code generators (Python, Node, Go, PowerShell, Java, C#, Rust)
   curl.rs         # cURL import/export from the canonical request spec
   openapi.rs      # OpenAPI 3.x / Swagger 2.0 import
-  postman.rs      # Postman Collection v2.1 import
-  store.rs        # Versioned JSON persistence via RequestSpec
+  postman.rs      # Postman Collection v2.1 import/export
+  runner.rs       # Sequential collection runner over the canonical request model
+  store.rs        # Versioned JSON persistence (workspaces, settings, cookies, history)
   util.rs         # Shared utilities (base64)
   net/
     client.rs     # hyper client with proxy routing & TLS
@@ -97,6 +100,7 @@ src/
     ui.rs         # Layout and interaction tests
     workspace.rs  # Workspace management tests
     regressions.rs# Compilation, binary upload, replay, codegen, import regressions
+    runner.rs     # Collection runner and variable sharing tests
 assets/
   icons/          # Application icons (api-launch.ico, api-launch.png, ...)
 ```

@@ -11,9 +11,15 @@ pub(crate) const CLONE: &str = "tree-clone";
 pub(crate) const NEW_REQUEST: &str = "tree-new-request";
 pub(crate) const NEW_FOLDER: &str = "tree-new-folder";
 pub(crate) const DELETE: &str = "tree-delete";
+pub(crate) const RUN: &str = "tree-run";
 
 pub(crate) fn entries() -> Vec<MenuEntry> {
-    vec![
+    entries_for(false)
+}
+
+/// Context-menu entries for the target item; folders also offer "Run collection".
+pub(crate) fn entries_for(is_folder: bool) -> Vec<MenuEntry> {
+    let mut items: Vec<MenuEntry> = vec![
         MenuItem::new(RENAME, "Rename…")
             .icon(&icons::PENCIL_LINE)
             .into(),
@@ -30,7 +36,16 @@ pub(crate) fn entries() -> Vec<MenuEntry> {
             .icon(&icons::TRASH)
             .danger(true)
             .into(),
-    ]
+    ];
+    if is_folder {
+        items.push(MenuEntry::Separator);
+        items.push(
+            MenuItem::new(RUN, "Run collection")
+                .icon(&icons::TASK)
+                .into(),
+        );
+    }
+    items
 }
 
 pub(crate) fn run(s: &mut PostmanState, id: &str, tx: &mut Tx) {
@@ -64,6 +79,11 @@ pub(crate) fn run(s: &mut PostmanState, id: &str, tx: &mut Tx) {
                 s.delete_node(id);
             }
         }
+        RUN => {
+            if let Some(id) = target {
+                s.run_node(id, tx);
+            }
+        }
         _ => {}
     }
     tx.instant();
@@ -83,7 +103,7 @@ pub(crate) fn mount(s: &PostmanState, p: Paint, layer: &mut Vec<El>) {
             .size(1.0, 1.0)
             .a11y_hidden(),
     );
-    let entries = entries();
+    let entries = entries_for(s.context_target.is_some_and(|id| s.is_folder(id)));
     let menu = ActionMenu::new(
         "tree-context",
         &entries,

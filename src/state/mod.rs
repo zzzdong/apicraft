@@ -87,6 +87,14 @@ pub enum Dialog {
         body: String,
     },
     History,
+    CodeGen {
+        target: crate::codegen::CodeGenTarget,
+        code: String,
+    },
+    Cookies,
+    Runner {
+        title: String,
+    },
 }
 
 pub struct PostmanState {
@@ -130,6 +138,12 @@ pub struct PostmanState {
     pub sidebar_tab: SidebarTab,
     /// Current drag-over hover target in the collection tree (None when not dragging).
     pub drag_target: Option<DragTarget>,
+    /// Sidebar collection filter text.
+    pub collection_search: TextEdit,
+    /// Latest-wins in-flight collection run.
+    pub runner_latest: crate::runner::RunnerLatest,
+    pub runner_running: bool,
+    pub runner_summary: Option<crate::runner::RunSummary>,
 }
 
 /// Response body panel tab selection.
@@ -208,6 +222,10 @@ impl Default for PostmanState {
             response_pretty: true,
             sidebar_tab: SidebarTab::Collection,
             drag_target: None,
+            collection_search: TextEdit::new(""),
+            runner_latest: rune::Latest::default(),
+            runner_running: false,
+            runner_summary: None,
         };
 
         let ws_id = state.take_id();
@@ -284,6 +302,7 @@ impl PostmanState {
     /// Attach the app's waker to every existing and future request's `Latest` slot.
     pub fn install_waker(&mut self, waker: Waker) {
         self.waker = Some(waker.clone());
+        self.runner_latest.set_waker(waker.clone());
         for workspace in &mut self.workspaces {
             for_each_draft_mut(&mut workspace.tree, &mut |draft| {
                 draft.latest.set_waker(waker.clone());
@@ -369,7 +388,7 @@ impl PostmanState {
 
     /// Poll every draft; multiple tabs may have independent in-flight requests.
     pub fn poll_all(&mut self, tx: &mut Tx) -> bool {
-        let mut changed = false;
+        let mut changed = self.poll_runner();
         for workspace in &mut self.workspaces {
             for_each_draft_mut(&mut workspace.tree, &mut |draft| {
                 let outcome = draft.poll_latest(self.next_history_id, tx);
@@ -824,7 +843,12 @@ impl PostmanState {
                 }
             }
             Dialog::Settings(draft) => self.settings = draft.apply(),
-            Dialog::Curl { .. } | Dialog::Message { .. } | Dialog::History => {}
+            Dialog::Curl { .. }
+            | Dialog::Message { .. }
+            | Dialog::History
+            | Dialog::CodeGen { .. }
+            | Dialog::Cookies
+            | Dialog::Runner { .. } => {}
         }
     }
 

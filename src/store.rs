@@ -7,9 +7,9 @@ use rune::Waker;
 use serde::{Deserialize, Serialize};
 
 use crate::state::{
-    ApiKeyLocation, AppSettings, AuthSpec, AuthType, BodyType, EnvVarRow, Environment, KvPair,
-    MethodChoice, PostmanState, RequestDraft, RequestSpec, RequestTab, ResponseVariableSource,
-    ResponseVariableSpec, TreeNode, Workspace,
+    ApiKeyLocation, AppSettings, AuthSpec, AuthType, BodyType, CookieJar, EnvVarRow, Environment,
+    KvPair, MethodChoice, PostmanState, RequestDraft, RequestHistoryEntry, RequestSpec, RequestTab,
+    ResponseVariableSource, ResponseVariableSpec, TreeNode, Workspace,
 };
 
 const STATE_VERSION: u32 = 1;
@@ -414,6 +414,12 @@ struct StateFile {
     active_workspace_id: u64,
     active_environment_id: Option<u64>,
     workspaces: Vec<WorkspaceSnapshot>,
+    #[serde(default)]
+    cookie_jar: CookieJar,
+    #[serde(default)]
+    history: Vec<RequestHistoryEntry>,
+    #[serde(default)]
+    next_history_id: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -469,6 +475,9 @@ impl PostmanState {
                 .iter()
                 .map(WorkspaceSnapshot::from_workspace)
                 .collect(),
+            cookie_jar: self.cookie_jar.clone(),
+            history: self.history.clone(),
+            next_history_id: self.next_history_id,
         }
     }
 
@@ -515,6 +524,18 @@ impl PostmanState {
         self.workspaces = workspaces;
         self.next_id = next_id;
         self.settings = file.settings;
+        self.cookie_jar = file.cookie_jar;
+        self.history = file.history;
+        self.next_history_id = file
+            .next_history_id
+            .max(
+                self.history
+                    .iter()
+                    .map(|entry| entry.id.saturating_add(1))
+                    .max()
+                    .unwrap_or(1),
+            )
+            .max(1);
         self.active_workspace_id = workspace_ids
             .iter()
             .find(|(old, _)| *old == saved_workspace_id)
@@ -763,5 +784,58 @@ mod tests {
             "variable pickers are rebuilt so the variables panel cannot panic"
         );
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn state_roundtrip_preserves_cookies_and_history() {
+        let mut state = PostmanState::default();
+        state.cookie_jar.set_cookie(
+            crate::state::Cookie::parse("sid=abc; Path=/", "http://example.com/").unwrap(),
+        );
+        state.history.push(crate::state::RequestHistoryEntry::new(
+            7,
+            "GET".to_owned(),
+            "http://example.com/".to_owned(),
+            200,
+            "OK".to_owned(),
+            5,
+            "ok".to_owned(),
+            vec![],
+        ));
+        state.next_history_id = 8;
+        let dir =
+            std::env::temp_dir().join(format!("apicraft-store-cookies-{}", std::process::id()));
+        let file = state_file(&dir);
+        state.save_to_disk(&file).expect("save state");
+        let mut loaded = PostmanState::default();
+        assert!(loaded.load_from_disk(&file).expect("load state"));
+        assert_eq!(loaded.cookie_jar.cookies.len(), 1);
+        assert_eq!(loaded.cookie_jar.cookies[0].name, "sid");
+        assert_eq!(loaded.history.len(), 1);
+        assert_eq!(loaded.history[0].url, "http://example.com/");
+        assert_eq!(loaded.next_history_id, 8);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn legacy_state_without_cookies_or_history_still_loads() {
+        let text = r#"{
+            "version": 1,
+            "settings": {"proxy_mode":"None","proxy_url":"","no_proxy":"","ignore_ssl_errors":false},
+            "active_workspace_id": 1,
+            "active_environment_id": null,
+            "workspaces": [{
+                "id": 1,
+                "name": "Default",
+                "tree": [],
+                "environments": []
+            }]
+        }"#;
+        let mut state = PostmanState::default();
+        let parsed: StateFile = serde_json::from_str(text).expect("parse legacy state");
+        state.restore(parsed).expect("restore legacy state");
+        assert!(state.cookie_jar.cookies.is_empty());
+        assert!(state.history.is_empty());
+        assert_eq!(state.next_history_id, 1);
     }
 }

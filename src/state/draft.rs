@@ -914,6 +914,37 @@ impl RequestDraft {
         self.query_params.push(HeaderRow::new("", ""));
     }
 
+    /// Moves inline query parameters from the URL into the Params table, returning how many
+    /// parameters were imported. Existing named rows are kept; blank rows are reused.
+    pub fn import_query_params_from_url(&mut self) -> usize {
+        let (base, pairs) = crate::state::http::take_query_params_from_url(&self.url.text);
+        if pairs.is_empty() {
+            return 0;
+        }
+        self.url = TextEdit::new(base);
+        let mut existing: Vec<HeaderRow> = self
+            .query_params
+            .drain(..)
+            .filter(|row| !row.name.text.trim().is_empty() || !row.value.text.is_empty())
+            .collect();
+        let mut added = 0;
+        for (name, value) in pairs {
+            if existing
+                .iter()
+                .any(|row| row.name.text.trim() == name && row.value.text == value)
+            {
+                continue;
+            }
+            existing.push(HeaderRow::new(name, value));
+            added += 1;
+        }
+        if existing.is_empty() {
+            existing.push(HeaderRow::new("", ""));
+        }
+        self.query_params = existing;
+        added
+    }
+
     pub fn remove_query_param(&mut self, index: usize) {
         if index < self.query_params.len() {
             self.query_params.remove(index);

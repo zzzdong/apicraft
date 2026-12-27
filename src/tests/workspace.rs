@@ -160,3 +160,63 @@ fn context_menu_renames_clones_and_deletes_requests() {
     assert!(rt.find(&format!("tree-node-{clone_id}")).is_none());
     assert_eq!(rt.state.active_request_id, get_id);
 }
+
+#[test]
+fn sidebar_search_filters_the_collection_tree() {
+    let mut rt = runtime();
+    let get_id = rt.state.request_id_named("Get hello").unwrap();
+    let post_id = rt.state.request_id_named("Post echo").unwrap();
+    assert!(rt.find("tree-search").is_some());
+
+    rt.update(|s, _| s.collection_search = TextEdit::new("post"));
+    rt.frame(0.0);
+    assert!(rt.find(&format!("tree-node-{post_id}")).is_some());
+    assert!(
+        rt.find(&format!("tree-node-{get_id}")).is_none(),
+        "non-matching requests are hidden"
+    );
+
+    // Folders stay visible while searching even if collapsed.
+    let folder_id = rt.state.active_workspace().tree[0].id();
+    rt.update(|s, _| {
+        s.toggle_folder(folder_id);
+        s.collection_search = TextEdit::new("echo");
+    });
+    rt.frame(0.0);
+    assert!(rt.find(&format!("tree-node-{post_id}")).is_some());
+    assert!(rt.find(&format!("tree-node-{folder_id}")).is_some());
+
+    rt.update(|s, _| s.collection_search = TextEdit::new("no-such-request"));
+    rt.frame(0.0);
+    assert!(rt.find("tree-search-empty").is_some());
+    assert!(rt.find(&format!("tree-node-{post_id}")).is_none());
+}
+
+#[test]
+fn environment_tab_edits_deletes_and_clears_active_environment() {
+    let mut rt = runtime();
+    let env_id = rt.state.active_environment_id.expect("starter env");
+    rt.update(|s, _| s.sidebar_tab = SidebarTab::Environment);
+    rt.frame(0.0);
+    assert!(rt.find("env-row-none").is_some());
+    assert!(rt.find(&format!("env-edit-{env_id}")).is_some());
+    assert!(rt.find(&format!("env-delete-{env_id}")).is_some());
+
+    rt.click(&format!("env-edit-{env_id}"));
+    rt.frame(0.0);
+    assert!(
+        matches!(rt.state.dialog, Some(Dialog::Environment { editing_id: Some(id), .. }) if id == env_id)
+    );
+    rt.click("dialog-cancel");
+    rt.frame(0.0);
+
+    rt.click("env-row-none");
+    rt.frame(0.0);
+    assert_eq!(rt.state.active_environment_id, None);
+
+    rt.click(&format!("env-delete-{env_id}"));
+    rt.frame(0.0);
+    assert!(rt.state.active_workspace().environments.is_empty());
+    assert_eq!(rt.state.active_environment_id, None);
+    assert!(rt.find(&format!("env-row-{env_id}")).is_none());
+}

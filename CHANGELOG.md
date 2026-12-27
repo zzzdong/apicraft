@@ -6,7 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+### Added
+- **Collection runner**: run a folder (or request) sequentially with the active environment, shared pre-request scripts, extracted variables, cookies and post-response tests; results open in a runner dialog with per-request status and pass/fail summary.
+- **Cookie manager**: `Cookies` dialog from the app bar (with a list of stored cookies, flags, delete/clear all); cookies and request history are now persisted in the state file.
+- **Postman Collection v2.1 export** for the active workspace (button in the workspace file row); Postman import now strips query strings into Params, detects JSON raw bodies, maps collection variables to a dedicated environment, and supports structured API key location and digest auth.
+- **Code generation**: 4 new targets (PowerShell, Java `HttpClient`, C# `HttpClient`, Rust `reqwest`) alongside cURL, Python, Node.js and Go; code is shown in a copyable dialog. Generators are split into per-language modules under `src/codegen/`.
+- **Dynamic variables**: `{{$timestamp}}`, `{{$isoTimestamp}}`, `{{$guid}}` and `{{$randomInt}}` resolve during substitution.
+- **Params ↔ URL helper**: Params tab action that moves inline query parameters from the URL into the query table (decoded, deduplicated).
+- **Sidebar search/filter** for the collection tree, including automatic expansion of matching folders and an empty-result state.
+- **Environment management in sidebar**: edit/delete buttons per environment and a `No environment` row.
+- **Usability**: Cancel button for in-flight requests, save response body for in-memory responses (not just streamed files), Ctrl/Cmd+N new request and Ctrl/Cmd+W close tab shortcuts.
+- `docs/ROADMAP.md`: re-planned goals, competitor gap analysis and milestone plan.
+
 ### Changed
+- Runner results have a single source of truth on `PostmanState`; runner work executes on the `Latest` worker pool.
+- State file loads older files without cookie/history fields via serde defaults.
 - Introduced a canonical `RequestSpec` / `CompiledRequest` model (`src/state/spec.rs`) as the single source of truth for persistence, cloning, imports, cURL export and code generation; removed duplicated field-by-field request conversions.
 - HTTP execution now consumes compiled requests (binary-safe `Vec<u8>` bodies) and tracks the final URL after redirects for cookie scoping.
 - Unified Headers/Params editors, history panels and file-import result handling in the UI; response tab state is now a typed enum; all four code-generation targets are selectable from the app bar.
@@ -43,5 +57,5 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Technical notes
 - `#![forbid(unsafe_code)]`
-- 47 unit and integration tests
+- 125 unit and integration tests
 - Release profile enables LTO, `codegen-units = 1`, and `panic = "abort"` for smaller/faster binaries

@@ -170,6 +170,18 @@ fn on_key(s: &mut PostmanState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.send_active(tx);
         return true;
     }
+    if ev.is_command('n') && !ev.mods.shift && !ev.mods.alt {
+        let parent = s.selected_folder_id();
+        s.new_request(parent);
+        tx.instant();
+        return true;
+    }
+    if ev.is_command('w') && !ev.mods.shift && !ev.mods.alt {
+        let id = s.active_request_id;
+        s.close_tab(id);
+        tx.instant();
+        return true;
+    }
     false
 }
 

@@ -7,6 +7,7 @@ use std::io::{BufWriter, Write as _};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use http_body::Body as _;
 use rune_psychoscript::{Script, ScriptOptions, Sources, Val};
@@ -478,7 +479,9 @@ pub(crate) fn script_value(ctx: &rune_psychoscript::HostCtx<'_>, value: Val) -> 
     Some(ctx.format_val(value))
 }
 
-/// Replaces `{{name}}` tokens once per pass with active environment variables.
+/// Replaces `{{name}}` tokens once per pass with active environment variables or dynamic
+/// variables prefixed with `$` (`{{$timestamp}}`, `{{$isoTimestamp}}`, `{{$guid}}`,
+/// `{{$randomInt}}`).
 pub fn substitute_variables(input: &str, vars: &[(String, String)]) -> String {
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
@@ -490,7 +493,9 @@ pub fn substitute_variables(input: &str, vars: &[(String, String)]) -> String {
             return out;
         };
         let key = after[..end].trim();
-        if let Some((_, value)) = vars.iter().find(|(name, _)| name == key) {
+        if let Some(dynamic) = dynamic_variable(key) {
+            out.push_str(&dynamic);
+        } else if let Some((_, value)) = vars.iter().find(|(name, _)| name == key) {
             out.push_str(value);
         } else {
             out.push_str("{{");
@@ -501,6 +506,161 @@ pub fn substitute_variables(input: &str, vars: &[(String, String)]) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// Resolves Postman-style dynamic variables (`{{$timestamp}}` etc.).
+fn dynamic_variable(key: &str) -> Option<String> {
+    match key {
+        "$timestamp" => Some(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs().to_string())
+                .unwrap_or_default(),
+        ),
+        "$isoTimestamp" => {
+            let secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            Some(format_iso_timestamp(secs))
+        }
+        "$guid" => Some(random_guid()),
+        "$randomInt" => Some((next_random_u64() % 1001).to_string()),
+        _ => None,
+    }
+}
+
+fn next_random_u64() -> u64 {
+    static SEQUENCE: AtomicU64 = AtomicU64::new(1);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let seq = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let mut z =
+        nanos ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ ((std::process::id() as u64) << 32);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+fn random_guid() -> String {
+    let mut bytes = [0u8; 16];
+    bytes[..8].copy_from_slice(&next_random_u64().to_be_bytes());
+    bytes[8..].copy_from_slice(&next_random_u64().to_be_bytes());
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0],
+        bytes[1],
+        bytes[2],
+        bytes[3],
+        bytes[4],
+        bytes[5],
+        bytes[6],
+        bytes[7],
+        bytes[8],
+        bytes[9],
+        bytes[10],
+        bytes[11],
+        bytes[12],
+        bytes[13],
+        bytes[14],
+        bytes[15]
+    )
+}
+
+/// Formats Unix seconds as an ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`).
+fn format_iso_timestamp(secs: i64) -> String {
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
+}
+
+/// Howard Hinnant's days-since-1970 to civil date algorithm.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if m <= 2 { y + 1 } else { y }, m as u32, d as u32)
+}
+
+/// Splits inline query parameters off a URL, returning the URL without its query string plus
+/// decoded `(name, value)` pairs. A fragment is kept at the end of the URL.
+pub fn take_query_params_from_url(url: &str) -> (String, Vec<(String, String)>) {
+    let Some(query_start) = url.find('?') else {
+        return (url.to_owned(), Vec::new());
+    };
+    let before = &url[..query_start];
+    let after = &url[query_start + 1..];
+    let (query, fragment) = match after.split_once('#') {
+        Some((query, fragment)) => (query, Some(fragment)),
+        None => (after, None),
+    };
+    let mut pairs = Vec::new();
+    for part in query.split('&') {
+        if part.is_empty() {
+            continue;
+        }
+        let (name, value) = part.split_once('=').unwrap_or((part, ""));
+        pairs.push((decode_query_component(name), decode_query_component(value)));
+    }
+    let mut base = before.to_owned();
+    if let Some(fragment) = fragment {
+        base.push('#');
+        base.push_str(fragment);
+    }
+    (base, pairs)
+}
+
+fn decode_query_component(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' if i + 2 < bytes.len() => {
+                let hex = |b: u8| match b {
+                    b'0'..=b'9' => Some(b - b'0'),
+                    b'a'..=b'f' => Some(b - b'a' + 10),
+                    b'A'..=b'F' => Some(b - b'A' + 10),
+                    _ => None,
+                };
+                match (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                    (Some(hi), Some(lo)) => {
+                        out.push((hi << 4) | lo);
+                        i += 3;
+                    }
+                    _ => {
+                        out.push(bytes[i]);
+                        i += 1;
+                    }
+                }
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 pub(crate) fn set_header(headers: &mut Vec<(String, String)>, name: String, value: String) {
@@ -553,7 +713,74 @@ pub(crate) fn encode_query_component(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::run_post_response_script;
+    use super::{
+        format_iso_timestamp, run_post_response_script, substitute_variables,
+        take_query_params_from_url,
+    };
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn dynamic_variables_resolve_known_tokens_and_leave_unknown_untouched() {
+        let out = substitute_variables(
+            "ts={{$timestamp}} iso={{$isoTimestamp}} guid={{$guid}} n={{$randomInt}} uuid={{$missing}} env={{name}}",
+            &[("name".to_owned(), "alice".to_owned())],
+        );
+        assert!(out.contains("env=alice"));
+        assert!(out.contains("uuid={{$missing}}"));
+        let ts_start = out.find("ts=").unwrap() + 3;
+        let ts_end = out[ts_start..].find(' ').unwrap() + ts_start;
+        let ts: u64 = out[ts_start..ts_end].parse().expect("unix timestamp");
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert!(
+            now.abs_diff(ts) <= 2,
+            "timestamp within 2s of now: {ts} vs {now}"
+        );
+        let iso_start = out.find("iso=").unwrap() + 4;
+        let iso_end = out[iso_start..].find(' ').unwrap() + iso_start;
+        let iso = &out[iso_start..iso_end];
+        assert_eq!(iso.len(), 20, "ISO timestamp shape: {iso}");
+        assert!(iso.ends_with('Z') && iso.contains('T'), "{iso}");
+        let guid_start = out.find("guid=").unwrap() + 5;
+        let guid_end = out[guid_start..].find(' ').unwrap() + guid_start;
+        let guid = &out[guid_start..guid_end];
+        assert_eq!(guid.len(), 36, "GUID shape: {guid}");
+        assert_eq!(guid.as_bytes()[14], b'4', "GUID version nibble: {guid}");
+        let n_start = out.find("n=").unwrap() + 2;
+        let n_end = out[n_start..].find(' ').unwrap() + n_start;
+        let n: u32 = out[n_start..n_end].parse().expect("random int");
+        assert!(n <= 1000);
+        let first = substitute_variables("{{$guid}}", &[]);
+        let second = substitute_variables("{{$guid}}", &[]);
+        assert_ne!(first, second, "each call generates a fresh GUID");
+    }
+
+    #[test]
+    fn iso_timestamp_formats_epoch_and_known_dates() {
+        assert_eq!(format_iso_timestamp(0), "1970-01-01T00:00:00Z");
+        assert_eq!(format_iso_timestamp(1_700_000_000), "2023-11-14T22:13:20Z");
+    }
+
+    #[test]
+    fn take_query_params_decodes_pairs_and_keeps_fragment() {
+        let (base, pairs) =
+            take_query_params_from_url("https://api.test/search?q=hello+world&tag=a%2Fb&flag#top");
+        assert_eq!(base, "https://api.test/search#top");
+        assert_eq!(
+            pairs,
+            vec![
+                ("q".to_owned(), "hello world".to_owned()),
+                ("tag".to_owned(), "a/b".to_owned()),
+                ("flag".to_owned(), String::new()),
+            ]
+        );
+        assert_eq!(
+            take_query_params_from_url("https://api.test/plain"),
+            ("https://api.test/plain".to_owned(), Vec::new())
+        );
+    }
 
     #[test]
     fn default_test_script_asserts_status_code() {

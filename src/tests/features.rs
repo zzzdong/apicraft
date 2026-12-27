@@ -450,3 +450,140 @@ fn redirect_switches_put_to_get_and_strips_credentials_across_origins() {
     assert!(header(&captured.headers, "cookie").is_none());
     assert!(header(&captured.headers, "content-type").is_none());
 }
+
+#[test]
+fn params_tab_imports_query_string_from_url() {
+    let mut rt = runtime();
+    rt.update(|s, _| {
+        let draft = s.active_draft_mut().unwrap();
+        draft.url = TextEdit::new("https://api.test/search?q=hello+world&page=2#top");
+        draft.query_params = vec![HeaderRow::new("existing", "1")];
+    });
+    rt.click("tab-params");
+    rt.frame(0.0);
+    assert!(rt.find("import-query-from-url").is_some());
+    rt.click("import-query-from-url");
+    rt.frame(0.0);
+
+    let draft = rt.state.active_draft().unwrap();
+    assert_eq!(draft.url.text, "https://api.test/search#top");
+    let pairs: Vec<(String, String)> = draft
+        .query_params
+        .iter()
+        .filter(|row| !row.name.text.trim().is_empty())
+        .map(|row| (row.name.text.clone(), row.value.text.clone()))
+        .collect();
+    assert_eq!(
+        pairs,
+        vec![
+            ("existing".to_owned(), "1".to_owned()),
+            ("q".to_owned(), "hello world".to_owned()),
+            ("page".to_owned(), "2".to_owned()),
+        ]
+    );
+    // Importing again does not duplicate rows.
+    rt.click("import-query-from-url");
+    rt.frame(0.0);
+    let count = rt
+        .state
+        .active_draft()
+        .unwrap()
+        .query_params
+        .iter()
+        .filter(|row| !row.name.text.trim().is_empty())
+        .count();
+    assert_eq!(count, 3);
+    assert!(rt.find("param-name-0").is_some());
+    assert!(rt.find("param-name-2").is_some());
+}
+
+#[test]
+fn cancel_button_aborts_an_in_flight_request() {
+    let (base, server) = spawn_streaming_server(16, Duration::from_secs(1));
+    let mut rt = runtime();
+    rt.update(|s, _| {
+        s.settings.request_timeout_secs = 10;
+        s.active_draft_mut().unwrap().url = TextEdit::new(format!("{base}/slow"));
+    });
+    rt.click("send");
+    rt.frame(0.0);
+    assert!(
+        rt.find("cancel-request").is_some(),
+        "in-flight request can be cancelled"
+    );
+    rt.click("cancel-request");
+    wait_for_reply(&mut rt);
+    let error = rt
+        .state
+        .active_draft()
+        .unwrap()
+        .error
+        .clone()
+        .expect("cancelled request reports an error");
+    assert!(error.contains("cancelled"), "{error}");
+    // The silent server thread finishes on its own; no need to block the test on it.
+    drop(server);
+}
+
+#[test]
+fn cookies_dialog_lists_deletes_and_clears_cookies() {
+    let mut rt = runtime();
+    rt.update(|s, _| {
+        s.cookie_jar.set_cookie(
+            crate::state::Cookie::parse(
+                "sid=abc; Path=/; HttpOnly; Secure",
+                "https://example.com/",
+            )
+            .unwrap(),
+        );
+        s.cookie_jar.set_cookie(
+            crate::state::Cookie::parse("theme=dark; Path=/app", "https://example.com/app/x")
+                .unwrap(),
+        );
+    });
+    rt.click("open-cookies");
+    rt.frame(0.0);
+    assert!(rt.find("cookies-dialog").is_some());
+    assert!(rt.find("cookie-row-0").is_some());
+    assert!(rt.find("cookie-row-1").is_some());
+    assert!(rt.find("cookie-delete-0").is_some());
+
+    rt.click("cookie-delete-0");
+    rt.frame(0.0);
+    assert_eq!(rt.state.cookie_jar.cookies.len(), 1);
+    assert_eq!(rt.state.cookie_jar.cookies[0].name, "theme");
+    assert!(rt.find("cookie-row-0").is_some());
+
+    rt.click("cookies-clear");
+    rt.frame(0.0);
+    assert!(rt.state.cookie_jar.cookies.is_empty());
+    assert!(rt.find("cookies-empty").is_some());
+}
+
+#[test]
+fn in_memory_response_offers_save_action() {
+    let mut rt = runtime();
+    rt.update(|s, _| {
+        let draft = s.active_draft_mut().unwrap();
+        draft.response = Some(ResponseView {
+            status: 200,
+            reason: "OK".to_owned(),
+            body: "hello".to_owned(),
+            bytes_received: 5,
+            body_file: None,
+            headers: vec![("content-type".to_owned(), "text/plain".to_owned())],
+            duration_ms: 1,
+            test_results: vec![],
+            final_url: None,
+        });
+        draft.response_body = TextEdit::new("hello");
+    });
+    rt.frame(0.0);
+    assert!(
+        rt.find("save-response").is_some(),
+        "save works without streaming"
+    );
+    rt.click("response-tab-raw");
+    rt.frame(0.0);
+    assert!(rt.find("save-response").is_some());
+}
