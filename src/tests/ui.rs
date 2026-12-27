@@ -72,6 +72,7 @@ fn long_response_body_scrolls_inside_its_panel() {
             headers: vec![],
             duration_ms: 0,
             test_results: vec![],
+            final_url: None,
         });
         draft.response_body = TextEdit::new(long);
     });
@@ -215,9 +216,10 @@ fn response_tabs_render_status_body_headers_and_test_results() {
                 passed: true,
                 error: None,
             }],
+            final_url: None,
         });
         draft.response_body = TextEdit::new(body);
-        s.response_body_view = "formatted".to_string();
+        s.response_body_view = ResponseTab::Formatted;
     });
     rt.frame(0.0);
 
@@ -310,9 +312,10 @@ fn first_response_tab_label_and_body_follow_the_response_format() {
             headers: vec![("content-type".to_owned(), "application/xml".to_owned())],
             duration_ms: 12,
             test_results: vec![],
+            final_url: None,
         });
         draft.response_body = TextEdit::new(body);
-        s.response_body_view = "formatted".to_string();
+        s.response_body_view = ResponseTab::Formatted;
     });
     rt.frame(0.0);
 
@@ -437,9 +440,10 @@ fn response_headers_panel_fills_height_and_scrolls() {
             headers: headers.clone(),
             duration_ms: 12,
             test_results: vec![],
+            final_url: None,
         });
         draft.response_body = TextEdit::new("{}");
-        s.response_body_view = "headers".to_string();
+        s.response_body_view = ResponseTab::Headers;
     });
     rt.frame(0.0);
 
@@ -494,9 +498,10 @@ fn response_headers_wrap_long_names_and_values() {
             headers: vec![(long_name.to_owned(), long_value.clone())],
             duration_ms: 12,
             test_results: vec![],
+            final_url: None,
         });
         draft.response_body = TextEdit::new("{}");
-        s.response_body_view = "headers".to_string();
+        s.response_body_view = ResponseTab::Headers;
     });
     rt.frame(0.0);
 
@@ -530,9 +535,10 @@ fn response_headers_empty_state_is_shown() {
             headers: vec![],
             duration_ms: 12,
             test_results: vec![],
+            final_url: None,
         });
         draft.response_body = TextEdit::new("{}");
-        s.response_body_view = "headers".to_string();
+        s.response_body_view = ResponseTab::Headers;
     });
     rt.frame(0.0);
     assert!(
@@ -587,7 +593,7 @@ fn auth_variants_stay_inside_auth_panel() {
         rt.update(|s, _| {
             let draft = s.active_draft_mut().unwrap();
             draft.active_tab = RequestTab::Auth;
-            draft.auth.auth_type = auth.clone();
+            draft.auth.auth_type = auth;
         });
         rt.frame(0.0);
         let elements = rt.elements();
@@ -773,6 +779,7 @@ fn response_status_bar_has_a_status_badge_and_metrics() {
             headers: vec![("content-type".to_owned(), "application/json".to_owned())],
             duration_ms: 145,
             test_results: vec![],
+            final_url: None,
         });
         draft.response_body = TextEdit::new(body);
     });

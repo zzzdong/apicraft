@@ -1,9 +1,8 @@
 //! Recursive collection tree and its traversal helpers.
 
-use anomaly_rune_ui::PickerState;
-use rune::{TextEdit, Waker};
+use rune::Waker;
 
-use crate::state::{KvRow, RequestDraft};
+use crate::state::RequestDraft;
 
 /// Drag payload carried between collection tree items during drag-and-drop reordering.
 #[derive(Clone, Debug)]
@@ -243,35 +242,8 @@ pub(crate) fn clone_tree_node(
                 .collect(),
         },
         TreeNode::Request { name, draft, .. } => {
-            let mut copy = RequestDraft::new(format!("{} copy", name), waker);
-            copy.method = draft.method;
-            copy.url = TextEdit::new(draft.url.text.as_str());
-            copy.active_tab = draft.active_tab;
-            copy.headers = draft
-                .headers
-                .iter()
-                .map(|row| KvRow::new(row.name.text.as_str(), row.value.text.as_str()))
-                .collect();
-            copy.query_params = draft
-                .query_params
-                .iter()
-                .map(|row| KvRow::new(row.name.text.as_str(), row.value.text.as_str()))
-                .collect();
-            copy.params = draft.params.clone();
-            copy.body_type = draft.body_type;
-            copy.description = TextEdit::new(draft.description.text.as_str());
-            copy.tags = draft.tags.clone();
-            copy.auth = draft.auth.clone();
-            copy.body = TextEdit::new(draft.body.text.as_str());
-            copy.script_enabled = draft.script_enabled;
-            copy.script = TextEdit::new(draft.script.text.as_str());
-            copy.script_output = TextEdit::new(draft.script_output.text.as_str());
-            copy.tests_enabled = draft.tests_enabled;
-            copy.tests = TextEdit::new(draft.tests.text.as_str());
-            copy.response_variables = draft.response_variables.clone();
-            copy.variable_pickers = (0..copy.response_variables.len())
-                .map(|_| PickerState::new())
-                .collect();
+            let mut copy = draft.cloned_with_waker(waker);
+            copy.name = format!("{name} copy");
             TreeNode::Request {
                 id,
                 name: format!("{name} copy"),

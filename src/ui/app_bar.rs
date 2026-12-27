@@ -1,13 +1,13 @@
 //! Top application bar and environment selector.
 
-use anomaly_rune_ui::Paint;
+use anomaly_rune_ui::{Paint, Picker, PickerStyle};
 use rune::{El, Tx, col, el, icon, row, text};
 use rune_kit::IconButtonVariant;
 use rune_theme_opencode::icons;
 
+use crate::codegen::{CodeGenTarget, generate_code};
 use crate::state::{Dialog, PostmanState};
 use crate::ui::{hairline, icon_btn, pickers::environment_picker};
-use crate::codegen::{CodeGenTarget, generate_code};
 
 pub(crate) fn app_bar(s: &PostmanState, p: Paint, layer: &mut Vec<El>) -> El {
     col()
@@ -47,6 +47,22 @@ pub(crate) fn app_bar(s: &PostmanState, p: Paint, layer: &mut Vec<El>) -> El {
                         .color(p.text()),
                 )
                 .child(el().key("appbar-spacer").grow(1.0))
+                .child(
+                    Picker::new(
+                        "codegen-target-picker",
+                        &CodeGenTarget::options(),
+                        Some(s.codegen_target.id()),
+                        &s.codegen_picker,
+                        |s: &mut PostmanState| &mut s.codegen_picker,
+                    )
+                    .style(PickerStyle::Field)
+                    .label("Generate code for")
+                    .width(150.0)
+                    .on_choose(|s: &mut PostmanState, id, _: &mut Tx| {
+                        s.codegen_target = CodeGenTarget::from_id(id);
+                    })
+                    .build(p, layer),
+                )
                 .child(environment_picker(s, p, layer))
                 .child(
                     icon_btn(
@@ -71,21 +87,18 @@ pub(crate) fn app_bar(s: &PostmanState, p: Paint, layer: &mut Vec<El>) -> El {
                     .key("open-settings"),
                 )
                 .child(
-                    icon_btn(
-                        &icons::CODE,
-                        "Generate code",
-                        IconButtonVariant::GhostMuted,
-                    )
-                    .on_press(|s: &mut PostmanState, tx: &mut Tx| {
-                        let code = generate_code(s, CodeGenTarget::Python);
-                        s.dialog = Some(Dialog::Message {
-                            title: "Generated code (Python)".to_owned(),
-                            body: code,
-                        });
-                        tx.instant();
-                    })
-                    .build(p.k)
-                    .key("generate-code"),
+                    icon_btn(&icons::CODE, "Generate code", IconButtonVariant::GhostMuted)
+                        .on_press(|s: &mut PostmanState, tx: &mut Tx| {
+                            let target = s.codegen_target;
+                            let code = generate_code(s, target);
+                            s.dialog = Some(Dialog::Message {
+                                title: format!("Generated code ({})", target.label()),
+                                body: code,
+                            });
+                            tx.instant();
+                        })
+                        .build(p.k)
+                        .key("generate-code"),
                 ),
         )
         .child(hairline(p, "appbar-hairline"))

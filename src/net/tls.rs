@@ -54,7 +54,8 @@ impl ServerCertVerifier for NoVerify {
 
 /// Loads a PEM file containing one or more certificates (DER-encoded).
 fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, String> {
-    let pem = fs::read_to_string(path).map_err(|err| format!("Read client cert '{path:?}': {err}"))?;
+    let pem =
+        fs::read_to_string(path).map_err(|err| format!("Read client cert '{path:?}': {err}"))?;
     let mut certs = Vec::new();
     for item in rustls_pemfile::certs(&mut Cursor::new(pem.as_bytes())) {
         certs.push(item.map_err(|err| format!("Parse client cert '{path:?}': {err}"))?);
@@ -67,11 +68,13 @@ fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, String> {
 
 /// Loads a PEM file containing a private key (PKCS#1 RSA, PKCS#8, or SEC#1 EC).
 fn load_private_key(path: &Path) -> Result<PrivateKeyDer<'static>, String> {
-    let pem = fs::read_to_string(path).map_err(|err| format!("Read client key '{path:?}': {err}"))?;
-    let mut keys: Vec<PrivateKeyDer<'static>> = rustls_pemfile::private_key(&mut Cursor::new(pem.as_bytes()))
-        .map_err(|err| format!("Parse client key '{path:?}': {err}"))?
-        .into_iter()
-        .collect();
+    let pem =
+        fs::read_to_string(path).map_err(|err| format!("Read client key '{path:?}': {err}"))?;
+    let mut keys: Vec<PrivateKeyDer<'static>> =
+        rustls_pemfile::private_key(&mut Cursor::new(pem.as_bytes()))
+            .map_err(|err| format!("Parse client key '{path:?}': {err}"))?
+            .into_iter()
+            .collect();
     keys.pop()
         .ok_or_else(|| format!("No private key found in '{path:?}'"))
 }
@@ -113,16 +116,20 @@ pub(crate) fn client_config(
         (Some(cert_path), Some(key_path)) => {
             let certs = load_certs(cert_path)?;
             let key = load_private_key(key_path)?;
-            builder.with_client_auth_cert(certs, key).map_err(|err| {
-                format!("TLS client certificate '{cert_path:?}': {err}")
-            })?
+            builder
+                .with_client_auth_cert(certs, key)
+                .map_err(|err| format!("TLS client certificate '{cert_path:?}': {err}"))?
         }
         (None, None) => builder.with_no_client_auth(),
         (Some(_), None) => {
-            return Err("Client certificate path is set but no private key path is provided.".to_owned());
+            return Err(
+                "Client certificate path is set but no private key path is provided.".to_owned(),
+            );
         }
         (None, Some(_)) => {
-            return Err("Client private key path is set but no certificate path is provided.".to_owned());
+            return Err(
+                "Client private key path is set but no certificate path is provided.".to_owned(),
+            );
         }
     };
 

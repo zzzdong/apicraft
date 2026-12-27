@@ -4,7 +4,7 @@
 //! terminal: method, URL, headers, plain-text/`--json` bodies, `-u` basic auth, `-G`, `-I`, `-A`.
 //! Unsupported flags produce an explicit error instead of silently dropping data.
 
-use crate::state::{MethodChoice, RequestDraft, http::append_query, http::encode_query_component};
+use crate::state::{BodyType, MethodChoice, RequestSpec, http::encode_query_component};
 use crate::util::base64_encode;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -12,6 +12,8 @@ pub struct CurlRequest {
     pub method: Option<MethodChoice>,
     pub url: String,
     pub headers: Vec<(String, String)>,
+    pub query_params: Vec<(String, String)>,
+    pub body_type: BodyType,
     pub body: String,
 }
 
@@ -173,7 +175,7 @@ pub fn parse(command: &str) -> Result<CurlRequest, String> {
             }
         }
         if !query.is_empty() {
-            out.url = append_query(&out.url, &query);
+            out.query_params = query;
         }
     } else {
         if !url_encoded_pairs.is_empty() {
@@ -184,12 +186,17 @@ pub fn parse(command: &str) -> Result<CurlRequest, String> {
                     if name.is_empty() {
                         encoded
                     } else {
-                        format!("{name}={encoded}")
+                        format!("{}={encoded}", encode_query_component(name))
                     }
                 })
                 .collect::<Vec<_>>()
                 .join("&");
             data_parts.push(body);
+            out.body_type = BodyType::UrlEncoded;
+        } else if saw_json {
+            out.body_type = BodyType::Json;
+        } else if !data_parts.is_empty() {
+            out.body_type = BodyType::RawText;
         }
         out.body = data_parts.join("&");
         if out.method.is_none() && !out.body.is_empty() {
@@ -203,37 +210,65 @@ pub fn parse(command: &str) -> Result<CurlRequest, String> {
     Ok(out)
 }
 
-/// Generates a POSIX-shell-quoted cURL command from the active request draft.
-pub fn generate(draft: &RequestDraft) -> String {
+/// Generates a POSIX-shell-quoted cURL command from the canonical request spec.
+///
+/// Uses the same compilation pipeline as sending, so auth, body types, form parameters and
+/// environment variables are reflected in the exported command.
+pub fn generate(spec: &RequestSpec, vars: &[(String, String)]) -> String {
+    let head =
+        spec.resolve_headers_and_url(vars, None)
+            .unwrap_or(crate::state::spec::ResolvedHead {
+                headers: Vec::new(),
+                url: crate::state::http::substitute_variables(&spec.url, vars),
+                effects: None,
+            });
+    let headers = &head.headers;
+    let url = &head.url;
     let mut parts = vec![
         "curl".to_owned(),
         "-X".to_owned(),
-        draft.method.label().to_owned(),
+        spec.method.label().to_owned(),
     ];
-    for header in &draft.headers {
-        let name = header.name.text.trim();
-        if name.is_empty() {
+    let user_content_type = spec
+        .headers
+        .iter()
+        .any(|h| h.name.trim().eq_ignore_ascii_case("content-type"));
+    for (name, value) in headers {
+        if !user_content_type && name.eq_ignore_ascii_case("content-type") {
             continue;
         }
         parts.push("-H".to_owned());
-        parts.push(quote(&format!("{name}: {}", header.value.text)));
+        parts.push(quote(&format!("{name}: {value}")));
     }
-    if draft.method.sends_body() && !draft.body.text.is_empty() {
+    if spec.body_sends() && spec.body_type == BodyType::MultipartForm {
+        for param in spec.params.iter().filter(|p| p.is_named()) {
+            let name = crate::state::http::substitute_variables(param.name.trim(), vars);
+            let value = if param.is_file {
+                match &param.file_path {
+                    Some(path) => {
+                        let mut value = format!("@{}", path.display());
+                        if let Some(file_name) = &param.file_name {
+                            let file_name =
+                                crate::state::http::substitute_variables(file_name, vars);
+                            value.push_str(&format!(";filename={file_name}"));
+                        }
+                        value
+                    }
+                    None => String::new(),
+                }
+            } else {
+                crate::state::http::substitute_variables(&param.value, vars)
+            };
+            parts.push("-F".to_owned());
+            parts.push(quote(&format!("{name}={value}")));
+        }
+    } else if let Ok(compiled) = spec.compile(vars, None)
+        && !compiled.body.is_empty()
+    {
         parts.push("--data-raw".to_owned());
-        parts.push(quote(&draft.body.text));
+        parts.push(quote(&String::from_utf8_lossy(&compiled.body)));
     }
-    let query: Vec<(String, String)> = draft
-        .query_params
-        .iter()
-        .filter(|p| !p.name.text.trim().is_empty())
-        .map(|p| {
-            (
-                p.name.text.trim().to_owned(),
-                p.value.text.trim().to_owned(),
-            )
-        })
-        .collect();
-    parts.push(quote(&append_query(&draft.url.text, &query)));
+    parts.push(quote(url));
     parts.join(" ")
 }
 
@@ -332,6 +367,7 @@ fn tokenize(input: &str) -> Result<Vec<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::http::append_query;
     use rune::TextEdit;
 
     #[test]
@@ -363,7 +399,14 @@ mod tests {
 
         let get = parse("curl -G -d 'q=hello world' http://example.com/search").expect("parse -G");
         assert_eq!(get.method, Some(MethodChoice::Get));
-        assert_eq!(get.url, "http://example.com/search?q=hello%20world");
+        assert_eq!(
+            append_query(&get.url, &get.query_params),
+            "http://example.com/search?q=hello%20world"
+        );
+        assert_eq!(
+            get.query_params,
+            vec![("q".to_owned(), "hello world".to_owned())]
+        );
         assert!(get.body.is_empty());
     }
 
@@ -391,12 +434,12 @@ mod tests {
 
     #[test]
     fn generated_command_roundtrips() {
-        let mut draft = RequestDraft::new("Roundtrip", None);
+        let mut draft = crate::state::RequestDraft::new("Roundtrip", None);
         draft.method = MethodChoice::Post;
         draft.url = TextEdit::new("http://127.0.0.1:8787/echo");
         draft.set_headers(&[("X-One", "it's ok")]);
         draft.body = TextEdit::new("line1\nline2");
-        let cmd = generate(&draft);
+        let cmd = generate(&draft.to_spec(), &[]);
         assert!(cmd.contains("it'\\''s ok"));
         let parsed = parse(&cmd).expect("parse generated command");
         assert_eq!(parsed.method, Some(MethodChoice::Post));

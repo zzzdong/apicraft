@@ -2,6 +2,7 @@
 
 mod features;
 mod http;
+mod regressions;
 mod ui;
 mod workspace;
 

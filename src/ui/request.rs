@@ -160,60 +160,25 @@ pub(crate) fn request_bar(s: &PostmanState, p: Paint, layer: &mut Vec<El>) -> El
     surface::apply(bar, p, SurfaceLevel::Card, p.m.radii.lg)
 }
 
-pub(crate) fn header_row(index: usize, header: &HeaderRow, p: Paint) -> El {
-    let name = TextInput::new(&header.name)
-        .placeholder("Header name")
-        .label("Header name")
-        .width(Some(240.0))
-        .on_edit(move |s: &mut PostmanState| {
-            &mut s.active_draft_mut().expect("draft").headers[index].name
-        })
-        .build(p.k)
-        .key(format!("header-name-{index}"));
-    let value = TextInput::new(&header.value)
-        .placeholder("Value")
-        .label("Header value")
-        .width(None)
-        .on_edit(move |s: &mut PostmanState| {
-            &mut s.active_draft_mut().expect("draft").headers[index].value
-        })
-        .build(p.k)
-        .key(format!("header-value-{index}"));
-    let remove = icon_btn(
-        &icons::TRASH,
-        "Remove header",
-        IconButtonVariant::GhostDanger,
-    )
-    .on_press(move |s: &mut PostmanState, _: &mut Tx| {
-        if let Some(draft) = s.active_draft_mut() {
-            draft.remove_header(index);
-        }
-    })
-    .build(p.k)
-    .key(format!("header-remove-{index}"));
-    row()
-        .key(format!("header-row-{index}"))
-        .w_full()
-        .px(12.0)
-        .py(5.0)
-        .gap(8.0)
-        .center_y()
-        .child(name)
-        .child(
-            col()
-                .key(format!("header-value-wrap-{index}"))
-                .grow(1.0)
-                .min_w(0.0)
-                .shrink()
-                .child(value),
-        )
-        .child(remove)
+struct KvPanelConfig {
+    singular: &'static str,
+    plural: &'static str,
+    get_rows: fn(&mut PostmanState) -> &mut Vec<HeaderRow>,
+    add_row: fn(&mut PostmanState),
+    remove_row: fn(&mut PostmanState, usize),
+    show_add: bool,
+    remove_help: &'static str,
 }
 
-pub(crate) fn headers_panel(s: &PostmanState, p: Paint) -> El {
-    let draft = s.active_draft().expect("active request draft");
+/// Shared key/value editor used by both the Headers and Params tabs.
+fn kv_panel(p: Paint, cfg: &KvPanelConfig, rows: &[HeaderRow]) -> El {
+    let singular = cfg.singular;
+    let plural = cfg.plural;
+    let get_rows = cfg.get_rows;
+    let add_row = cfg.add_row;
+    let remove_row = cfg.remove_row;
     let labels = row()
-        .key("headers-columns")
+        .key(format!("{plural}-columns"))
         .w_full()
         .px(12.0)
         .pt(8.0)
@@ -222,120 +187,48 @@ pub(crate) fn headers_panel(s: &PostmanState, p: Paint) -> El {
         .center_y()
         .child(
             text("Key")
-                .key("header-key-label")
+                .key(format!("{singular}-key-label"))
                 .font(p.meta())
                 .color(p.muted())
                 .w(240.0),
         )
         .child(
             text("Value")
-                .key("header-value-label")
+                .key(format!("{singular}-value-label"))
                 .font(p.meta())
                 .color(p.muted())
                 .grow(1.0),
         )
-        .child(el().key("header-remove-spacer").w(24.0));
+        .child(el().key(format!("{singular}-remove-spacer")).w(24.0));
 
-    let rows: Vec<El> = draft
-        .headers
+    let rendered: Vec<El> = rows
         .iter()
         .enumerate()
-        .map(|(index, header)| header_row(index, header, p))
-        .collect();
-    let list = col()
-        .key("headers-list")
-        .w_full()
-        .gap(0.0)
-        .pb(6.0)
-        .children(rows);
-    let viewport = col()
-        .key("headers-viewport")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
-        .child(list);
-    let list_area = rune_kit::scroll_bar(p.k, "headers-area", "headers-viewport", viewport)
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0);
-
-    let panel = col()
-        .key("headers-panel")
-        .w_full()
-        .h(REQUEST_PANEL_H)
-        .min_h(0.0)
-        .child(labels)
-        .child(list_area);
-    surface::apply(panel, p, SurfaceLevel::Card, p.m.radii.lg)
-}
-
-/// Params tab: URL query parameters, always appended to the request URL.
-pub(crate) fn params_panel(s: &PostmanState, p: Paint) -> El {
-    let draft = s.active_draft().expect("active request draft");
-    let labels = row()
-        .key("params-columns")
-        .w_full()
-        .px(12.0)
-        .pt(8.0)
-        .pb(2.0)
-        .gap(8.0)
-        .center_y()
-        .child(
-            text("Key")
-                .key("param-key-label")
-                .font(p.meta())
-                .color(p.muted())
-                .w(240.0),
-        )
-        .child(
-            text("Value")
-                .key("param-value-label")
-                .font(p.meta())
-                .color(p.muted())
-                .grow(1.0),
-        )
-        .child(el().key("param-remove-spacer").w(24.0));
-
-    let rows: Vec<El> = draft
-        .query_params
-        .iter()
-        .enumerate()
-        .map(|(index, param)| {
-            let name = TextInput::new(&param.name)
-                .placeholder("Parameter name")
-                .label("Parameter name")
+        .map(|(index, row_data)| {
+            let name = TextInput::new(&row_data.name)
+                .placeholder("Key")
+                .label("Key")
                 .width(Some(240.0))
-                .on_edit(move |s: &mut PostmanState| {
-                    &mut s.active_draft_mut().expect("draft").query_params[index].name
-                })
+                .on_edit(move |s: &mut PostmanState| &mut get_rows(s)[index].name)
                 .build(p.k)
-                .key(format!("param-name-{index}"));
-            let value = TextInput::new(&param.value)
+                .key(format!("{singular}-name-{index}"));
+            let value = TextInput::new(&row_data.value)
                 .placeholder("Value")
-                .label("Parameter value")
+                .label("Value")
                 .width(None)
-                .on_edit(move |s: &mut PostmanState| {
-                    &mut s.active_draft_mut().expect("draft").query_params[index].value
-                })
+                .on_edit(move |s: &mut PostmanState| &mut get_rows(s)[index].value)
                 .build(p.k)
-                .key(format!("param-value-{index}"));
+                .key(format!("{singular}-value-{index}"));
             let remove = icon_btn(
                 &icons::TRASH,
-                "Remove parameter",
+                cfg.remove_help,
                 IconButtonVariant::GhostDanger,
             )
-            .on_press(move |s: &mut PostmanState, _: &mut Tx| {
-                if let Some(draft) = s.active_draft_mut() {
-                    draft.remove_query_param(index);
-                }
-            })
+            .on_press(move |s: &mut PostmanState, _: &mut Tx| remove_row(s, index))
             .build(p.k)
-            .key(format!("param-remove-{index}"));
+            .key(format!("{singular}-remove-{index}"));
             row()
-                .key(format!("param-row-{index}"))
+                .key(format!("{singular}-row-{index}"))
                 .w_full()
                 .px(12.0)
                 .py(5.0)
@@ -344,7 +237,7 @@ pub(crate) fn params_panel(s: &PostmanState, p: Paint) -> El {
                 .child(name)
                 .child(
                     col()
-                        .key(format!("param-value-wrap-{index}"))
+                        .key(format!("{singular}-value-wrap-{index}"))
                         .grow(1.0)
                         .min_w(0.0)
                         .shrink()
@@ -354,13 +247,13 @@ pub(crate) fn params_panel(s: &PostmanState, p: Paint) -> El {
         })
         .collect();
     let list = col()
-        .key("params-list")
+        .key(format!("{plural}-list"))
         .w_full()
         .gap(0.0)
         .pb(6.0)
-        .children(rows);
+        .children(rendered);
     let viewport = col()
-        .key("params-viewport")
+        .key(format!("{plural}-viewport"))
         .w_full()
         .grow(1.0)
         .min_h(0.0)
@@ -368,36 +261,88 @@ pub(crate) fn params_panel(s: &PostmanState, p: Paint) -> El {
             stick_bottom: false,
         })
         .child(list);
-    let list_area = rune_kit::scroll_bar(p.k, "params-area", "params-viewport", viewport)
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0);
+    let list_area = rune_kit::scroll_bar(
+        p.k,
+        &format!("{plural}-area"),
+        &format!("{plural}-viewport"),
+        viewport,
+    )
+    .w_full()
+    .grow(1.0)
+    .min_h(0.0);
 
-    let add = icon_btn(&icons::PLUS, "Add parameter", IconButtonVariant::GhostMuted)
-        .on_press(|s: &mut PostmanState, _: &mut Tx| {
-            if let Some(draft) = s.active_draft_mut() {
-                draft.add_query_param();
-            }
-        })
-        .build(p.k)
-        .key("add-param");
-
-    let panel = col()
-        .key("params-panel")
+    let mut panel = col()
+        .key(format!("{plural}-panel"))
         .w_full()
         .h(REQUEST_PANEL_H)
         .min_h(0.0)
         .child(labels)
-        .child(list_area)
-        .child(
+        .child(list_area);
+    if cfg.show_add {
+        panel = panel.child(
             row()
-                .key("params-add-row")
+                .key(format!("{plural}-add-row"))
                 .w_full()
                 .px(12.0)
                 .py(6.0)
-                .child(add),
+                .child(
+                    icon_btn(&icons::PLUS, "Add parameter", IconButtonVariant::GhostMuted)
+                        .on_press(move |s: &mut PostmanState, _: &mut Tx| add_row(s))
+                        .build(p.k)
+                        .key(format!("add-{singular}")),
+                ),
         );
+    }
     surface::apply(panel, p, SurfaceLevel::Card, p.m.radii.lg)
+}
+
+pub(crate) fn headers_panel(s: &PostmanState, p: Paint) -> El {
+    kv_panel(
+        p,
+        &KvPanelConfig {
+            singular: "header",
+            plural: "headers",
+            get_rows: |s| &mut s.active_draft_mut().expect("draft").headers,
+            add_row: |s| {
+                if let Some(draft) = s.active_draft_mut() {
+                    draft.add_header();
+                }
+            },
+            remove_row: |s, index| {
+                if let Some(draft) = s.active_draft_mut() {
+                    draft.remove_header(index);
+                }
+            },
+            show_add: false,
+            remove_help: "Remove header",
+        },
+        &s.active_draft().expect("active request draft").headers,
+    )
+}
+
+/// Params tab: URL query parameters, always appended to the request URL.
+pub(crate) fn params_panel(s: &PostmanState, p: Paint) -> El {
+    kv_panel(
+        p,
+        &KvPanelConfig {
+            singular: "param",
+            plural: "params",
+            get_rows: |s| &mut s.active_draft_mut().expect("draft").query_params,
+            add_row: |s| {
+                if let Some(draft) = s.active_draft_mut() {
+                    draft.add_query_param();
+                }
+            },
+            remove_row: |s, index| {
+                if let Some(draft) = s.active_draft_mut() {
+                    draft.remove_query_param(index);
+                }
+            },
+            show_add: true,
+            remove_help: "Remove parameter",
+        },
+        &s.active_draft().expect("active request draft").query_params,
+    )
 }
 
 pub(crate) fn body_panel(s: &PostmanState, p: Paint, layer: &mut Vec<El>) -> El {
@@ -1205,15 +1150,12 @@ pub(crate) fn variables_panel(s: &PostmanState, p: Paint, layer: &mut Vec<El>) -
                 crate::state::ResponseVariableSource::Header => "header",
             };
             let source_picker = Picker::new(
-                &format!("var-source-picker-{index}"),
+                format!("var-source-picker-{index}"),
                 &source_options,
                 Some(source_label),
                 &draft.variable_pickers[index],
                 move |s: &mut PostmanState| {
-                    &mut s
-                        .active_draft_mut()
-                        .expect("draft")
-                        .variable_pickers[index]
+                    &mut s.active_draft_mut().expect("draft").variable_pickers[index]
                 },
             )
             .style(PickerStyle::Field)
@@ -1230,28 +1172,30 @@ pub(crate) fn variables_panel(s: &PostmanState, p: Paint, layer: &mut Vec<El>) -
             .build(p, layer)
             .key(format!("var-source-{index}"));
 
-            let expression_input = TextInput::new(
-                &draft.response_variables[index].expression,
-            )
-            .placeholder("Expression")
-            .label("Expression")
-            .width(None)
-            .on_edit(move |s: &mut PostmanState| match s.active_draft_mut() {
-                Some(draft) => &mut draft.response_variables[index].expression,
-                _ => unreachable!("active draft must exist"),
-            })
-            .build(p.k)
-            .key(format!("var-expression-{index}"));
-
-            let remove = icon_btn(&icons::TRASH, "Remove variable", IconButtonVariant::GhostDanger)
-                .on_press(move |s: &mut PostmanState, _: &mut Tx| {
-                    if let Some(draft) = s.active_draft_mut() {
-                        draft.response_variables.remove(index);
-                        draft.variable_pickers.remove(index);
-                    }
+            let expression_input = TextInput::new(&draft.response_variables[index].expression)
+                .placeholder("Expression")
+                .label("Expression")
+                .width(None)
+                .on_edit(move |s: &mut PostmanState| match s.active_draft_mut() {
+                    Some(draft) => &mut draft.response_variables[index].expression,
+                    _ => unreachable!("active draft must exist"),
                 })
                 .build(p.k)
-                .key(format!("var-remove-{index}"));
+                .key(format!("var-expression-{index}"));
+
+            let remove = icon_btn(
+                &icons::TRASH,
+                "Remove variable",
+                IconButtonVariant::GhostDanger,
+            )
+            .on_press(move |s: &mut PostmanState, _: &mut Tx| {
+                if let Some(draft) = s.active_draft_mut() {
+                    draft.response_variables.remove(index);
+                    draft.variable_pickers.remove(index);
+                }
+            })
+            .build(p.k)
+            .key(format!("var-remove-{index}"));
 
             row()
                 .key(format!("var-row-{index}"))
@@ -1272,23 +1216,21 @@ pub(crate) fn variables_panel(s: &PostmanState, p: Paint, layer: &mut Vec<El>) -
         })
         .collect();
 
-    let add = icon_btn(
-        &icons::PLUS,
-        "Add variable",
-        IconButtonVariant::GhostMuted,
-    )
-    .on_press(move |s: &mut PostmanState, _: &mut Tx| {
-        if let Some(draft) = s.active_draft_mut() {
-            draft.response_variables.push(crate::state::ResponseVariable::new(
-                String::new(),
-                crate::state::ResponseVariableSource::JsonPath,
-                String::new(),
-            ));
-            draft.variable_pickers.push(PickerState::new());
-        }
-    })
-    .build(p.k)
-    .key("add-variable");
+    let add = icon_btn(&icons::PLUS, "Add variable", IconButtonVariant::GhostMuted)
+        .on_press(move |s: &mut PostmanState, _: &mut Tx| {
+            if let Some(draft) = s.active_draft_mut() {
+                draft
+                    .response_variables
+                    .push(crate::state::ResponseVariable::new(
+                        String::new(),
+                        crate::state::ResponseVariableSource::JsonPath,
+                        String::new(),
+                    ));
+                draft.variable_pickers.push(PickerState::new());
+            }
+        })
+        .build(p.k)
+        .key("add-variable");
 
     let list = col()
         .key("variables-list")

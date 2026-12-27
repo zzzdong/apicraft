@@ -9,7 +9,7 @@ use rune_kit::{CodeView, IconButtonVariant};
 use rune_theme_opencode::icons;
 use serde_json::Value;
 
-use crate::state::{PostmanState, ResponseView};
+use crate::state::{PostmanState, ResponseTab, ResponseView};
 use crate::ui::{PRIMARY_KEY, hairline, icon_btn, status_tone};
 
 /// Cap rendered code lines so a 64 KiB single-line-per-char body cannot stall a frame.
@@ -662,21 +662,21 @@ fn code_viewport(body: &str, format: BodyFormat, p: Paint) -> El {
 
 /// Text copied by the single response toolbar button: whatever the active tab displays.
 fn active_tab_copy_text(
-    tab: &str,
+    tab: ResponseTab,
     response: &ResponseView,
     raw_body: &str,
     formatted_body: &str,
 ) -> String {
     match tab {
-        "formatted" => formatted_body.to_owned(),
-        "raw" => raw_body.to_owned(),
-        "headers" => response
+        ResponseTab::Formatted => formatted_body.to_owned(),
+        ResponseTab::Raw => raw_body.to_owned(),
+        ResponseTab::Headers => response
             .headers
             .iter()
             .map(|(name, value)| format!("{name}: {value}"))
             .collect::<Vec<_>>()
             .join("\n"),
-        "tests" => response
+        ResponseTab::Tests => response
             .test_results
             .iter()
             .map(|result| {
@@ -688,7 +688,6 @@ fn active_tab_copy_text(
             })
             .collect::<Vec<_>>()
             .join("\n"),
-        _ => formatted_body.to_owned(),
     }
 }
 
@@ -771,12 +770,7 @@ pub(crate) fn response_panel(s: &PostmanState, p: Paint, _layer: &mut Vec<El>) -
         let format = detect_body_format(response, &raw_body);
         let formatted_body = format_body(&raw_body, format, s.response_pretty);
 
-        let active_tab = match s.response_body_view.as_str() {
-            "raw" => "raw",
-            "headers" => "headers",
-            "tests" => "tests",
-            _ => "formatted",
-        };
+        let active_tab = s.response_body_view;
         let tabs = row()
             .key("response-tabs")
             .w_full()
@@ -785,43 +779,43 @@ pub(crate) fn response_panel(s: &PostmanState, p: Paint, _layer: &mut Vec<El>) -
             .child(response_tab(
                 "response-tab-formatted",
                 format.label(),
-                active_tab == "formatted",
+                active_tab == ResponseTab::Formatted,
                 None,
                 p,
-                |s: &mut PostmanState| s.response_body_view = "formatted".to_string(),
+                |s: &mut PostmanState| s.response_body_view = ResponseTab::Formatted,
             ))
             .child(response_tab(
                 "response-tab-raw",
                 "Raw",
-                active_tab == "raw",
+                active_tab == ResponseTab::Raw,
                 None,
                 p,
-                |s: &mut PostmanState| s.response_body_view = "raw".to_string(),
+                |s: &mut PostmanState| s.response_body_view = ResponseTab::Raw,
             ))
             .child(response_tab(
                 "response-tab-headers",
                 "Headers",
-                active_tab == "headers",
+                active_tab == ResponseTab::Headers,
                 Some(response.headers.len()),
                 p,
-                |s: &mut PostmanState| s.response_body_view = "headers".to_string(),
+                |s: &mut PostmanState| s.response_body_view = ResponseTab::Headers,
             ))
             .child(response_tab(
                 "response-tab-tests",
                 "Test Results",
-                active_tab == "tests",
+                active_tab == ResponseTab::Tests,
                 Some(response.test_results.len()),
                 p,
-                |s: &mut PostmanState| s.response_body_view = "tests".to_string(),
+                |s: &mut PostmanState| s.response_body_view = ResponseTab::Tests,
             ));
 
         let section_title = match active_tab {
-            "headers" => "Response Headers",
-            "tests" => "Test Results",
-            _ => "Response Body",
+            ResponseTab::Headers => "Response Headers",
+            ResponseTab::Tests => "Test Results",
+            ResponseTab::Formatted | ResponseTab::Raw => "Response Body",
         };
         let mut toolbar: Vec<El> = Vec::new();
-        if active_tab == "formatted" && format.is_structured() {
+        if active_tab == ResponseTab::Formatted && format.is_structured() {
             toolbar.push(
                 icon_btn(
                     &icons::CODE_LINES,
@@ -837,10 +831,10 @@ pub(crate) fn response_panel(s: &PostmanState, p: Paint, _layer: &mut Vec<El>) -
             );
         }
         let copy_help = match active_tab {
-            "raw" => "Copy raw body".to_owned(),
-            "headers" => "Copy response headers".to_owned(),
-            "tests" => "Copy test results".to_owned(),
-            _ => format!("Copy {} body", format.label()),
+            ResponseTab::Raw => "Copy raw body".to_owned(),
+            ResponseTab::Headers => "Copy response headers".to_owned(),
+            ResponseTab::Tests => "Copy test results".to_owned(),
+            ResponseTab::Formatted => format!("Copy {} body", format.label()),
         };
         let copy_text = active_tab_copy_text(active_tab, response, &raw_body, &formatted_body);
         toolbar.push(
@@ -855,7 +849,7 @@ pub(crate) fn response_panel(s: &PostmanState, p: Paint, _layer: &mut Vec<El>) -
             .build(p.k)
             .key("copy-response"),
         );
-        if matches!(active_tab, "formatted" | "raw")
+        if matches!(active_tab, ResponseTab::Formatted | ResponseTab::Raw)
             && let Some(path) = &response.body_file
         {
             let source = path.clone();
@@ -888,10 +882,10 @@ pub(crate) fn response_panel(s: &PostmanState, p: Paint, _layer: &mut Vec<El>) -
             .children(toolbar);
 
         let body: El = match active_tab {
-            "headers" => response_headers_panel(response, p),
-            "tests" => test_results_panel(response, p),
-            "raw" => code_viewport(&raw_body, BodyFormat::Text, p),
-            _ => code_viewport(&formatted_body, format, p),
+            ResponseTab::Headers => response_headers_panel(response, p),
+            ResponseTab::Tests => test_results_panel(response, p),
+            ResponseTab::Raw => code_viewport(&raw_body, BodyFormat::Text, p),
+            ResponseTab::Formatted => code_viewport(&formatted_body, format, p),
         };
         let mut content = col()
             .key("response")
@@ -969,6 +963,7 @@ mod tests {
             headers: vec![("content-type".to_owned(), content_type.to_owned())],
             duration_ms: 12,
             test_results: vec![],
+            final_url: None,
         }
     }
 
@@ -1057,20 +1052,24 @@ mod tests {
                 passed: true,
                 error: None,
             }],
+            final_url: None,
         };
         let raw = "{\"a\":1}";
         let pretty = "{\n  \"a\": 1\n}";
         assert_eq!(
-            active_tab_copy_text("formatted", &response, raw, pretty),
+            active_tab_copy_text(ResponseTab::Formatted, &response, raw, pretty),
             pretty
         );
-        assert_eq!(active_tab_copy_text("raw", &response, raw, pretty), raw);
         assert_eq!(
-            active_tab_copy_text("headers", &response, raw, pretty),
+            active_tab_copy_text(ResponseTab::Raw, &response, raw, pretty),
+            raw
+        );
+        assert_eq!(
+            active_tab_copy_text(ResponseTab::Headers, &response, raw, pretty),
             "content-type: application/json"
         );
         assert_eq!(
-            active_tab_copy_text("tests", &response, raw, pretty),
+            active_tab_copy_text(ResponseTab::Tests, &response, raw, pretty),
             "✓ Status is 200"
         );
     }

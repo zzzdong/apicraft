@@ -18,6 +18,7 @@ pub mod draft;
 pub mod http;
 pub mod method;
 pub mod settings;
+pub mod spec;
 #[cfg(test)]
 mod tests;
 pub mod tree;
@@ -25,6 +26,7 @@ pub mod tree;
 pub use draft::*;
 pub use method::MethodChoice;
 pub use settings::{AppSettings, ProxyMode, SettingsDraft};
+pub use spec::{AuthSpec, CompiledRequest, KvPair, RequestSpec, ResponseVariableSpec};
 pub use tree::{DragItem, DragTarget, TreeNode};
 use tree::{
     clone_tree_node, collect_request_ids, find_draft, find_draft_mut, find_node, find_node_mut,
@@ -117,14 +119,27 @@ pub struct PostmanState {
     pub next_history_id: u64,
     /// Cookie jar shared across all requests.
     pub cookie_jar: crate::state::draft::CookieJar,
-    /// Currently selected response tab ("formatted", "raw", "headers", "tests").
-    pub response_body_view: String,
+    /// Selected target for the code generation action.
+    pub codegen_target: crate::codegen::CodeGenTarget,
+    pub codegen_picker: PickerState,
+    /// Currently selected response tab.
+    pub response_body_view: ResponseTab,
     /// Pretty-print structured bodies (JSON / XML / HTML) in the response body view.
     pub response_pretty: bool,
     /// Active sidebar tab: Collection / History / Environment.
     pub sidebar_tab: SidebarTab,
     /// Current drag-over hover target in the collection tree (None when not dragging).
     pub drag_target: Option<DragTarget>,
+}
+
+/// Response body panel tab selection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ResponseTab {
+    #[default]
+    Formatted,
+    Raw,
+    Headers,
+    Tests,
 }
 
 /// Sidebar tab selection.
@@ -187,7 +202,9 @@ impl Default for PostmanState {
             history: Vec::new(),
             next_history_id: 1,
             cookie_jar: CookieJar::default(),
-            response_body_view: "formatted".to_string(),
+            codegen_target: crate::codegen::CodeGenTarget::default(),
+            codegen_picker: PickerState::new(),
+            response_body_view: ResponseTab::Formatted,
             response_pretty: true,
             sidebar_tab: SidebarTab::Collection,
             drag_target: None,
@@ -334,8 +351,10 @@ impl PostmanState {
             if let Some(draft) = self.active_draft() {
                 let url = crate::state::http::substitute_variables(&draft.url.text, &vars);
                 if let Ok(uri) = url.parse::<Uri>() {
-                    uri.host()
-                        .and_then(|domain| self.cookie_jar.cookie_header(domain, uri.path()))
+                    uri.host().and_then(|domain| {
+                        let secure = uri.scheme() == Some(&::http::uri::Scheme::HTTPS);
+                        self.cookie_jar.cookie_header(domain, uri.path(), secure)
+                    })
                 } else {
                     None
                 }
@@ -351,12 +370,11 @@ impl PostmanState {
     /// Poll every draft; multiple tabs may have independent in-flight requests.
     pub fn poll_all(&mut self, tx: &mut Tx) -> bool {
         let mut changed = false;
-        let base_vars = self.active_environment_vars();
         for workspace in &mut self.workspaces {
             for_each_draft_mut(&mut workspace.tree, &mut |draft| {
-                let (draft_changed, entry) = draft.poll_latest(self.next_history_id, tx);
-                changed |= draft_changed;
-                if let Some(entry) = entry {
+                let outcome = draft.poll_latest(self.next_history_id, tx);
+                changed |= outcome.changed;
+                if let Some(entry) = outcome.history {
                     self.next_history_id += 1;
                     // Keep only the latest 200 entries.
                     if self.history.len() >= 200 {
@@ -364,27 +382,16 @@ impl PostmanState {
                     }
                     self.history.push(entry);
                 }
-                // Process Set-Cookie headers from the response using the substituted URL.
-                if let Some(response) = draft.response.as_ref() {
-                    let mut vars = base_vars.clone();
-                    vars.extend(draft.extracted_variables.iter().cloned());
-                    let url = crate::state::http::substitute_variables(&draft.url.text, &vars);
-                    let uri = url.parse::<Uri>().ok();
+                // Process Set-Cookie exactly once when a response lands, scoped to the final URL.
+                if let Some(response) = outcome.response {
+                    let url = response
+                        .final_url
+                        .clone()
+                        .unwrap_or_else(|| draft.url.text.clone());
                     for (name, value) in &response.headers {
                         if name.eq_ignore_ascii_case("set-cookie")
-                            && let Some((cookie_name, cookie_value)) = value.split_once('=')
+                            && let Some(cookie) = Cookie::parse(value, &url)
                         {
-                            let cookie = Cookie::new(
-                                cookie_name.trim().to_owned(),
-                                cookie_value
-                                    .split(';')
-                                    .next()
-                                    .unwrap_or(cookie_value)
-                                    .trim()
-                                    .to_owned(),
-                                uri.as_ref().and_then(|u| u.host()).unwrap_or("").to_owned(),
-                                uri.as_ref().map(|u| u.path()).unwrap_or("").to_owned(),
-                            );
                             self.cookie_jar.set_cookie(cookie);
                         }
                     }
@@ -678,9 +685,7 @@ impl PostmanState {
         // A folder may not be dropped into its own subtree.
         if find_node(tree, item_id).is_some_and(TreeNode::is_folder) {
             match target {
-                DragTarget::IntoFolder(folder_id)
-                    if is_descendant(tree, folder_id, item_id) =>
-                {
+                DragTarget::IntoFolder(folder_id) if is_descendant(tree, folder_id, item_id) => {
                     return;
                 }
                 DragTarget::Before(sibling_id) if is_descendant(tree, item_id, sibling_id) => {
@@ -694,9 +699,11 @@ impl PostmanState {
         };
         let placed = match target {
             DragTarget::Root => insert_node(&mut self.active_workspace_mut().tree, None, removed),
-            DragTarget::IntoFolder(folder_id) => {
-                insert_node(&mut self.active_workspace_mut().tree, Some(folder_id), removed)
-            }
+            DragTarget::IntoFolder(folder_id) => insert_node(
+                &mut self.active_workspace_mut().tree,
+                Some(folder_id),
+                removed,
+            ),
             DragTarget::Before(sibling_id) => {
                 insert_node_before(&mut self.active_workspace_mut().tree, sibling_id, removed)
             }
@@ -865,8 +872,7 @@ impl PostmanState {
         self.dialog = Some(Dialog::History);
     }
 
-    /// Replay a history entry by copying its fields into the active draft.
-    #[allow(dead_code)]
+    /// Replay a history entry by restoring the captured request into the active draft.
     pub fn replay_history_entry(&mut self, id: u64) {
         let entry = match self.history.iter().find(|e| e.id == id) {
             Some(e) => e.clone(),
@@ -875,17 +881,20 @@ impl PostmanState {
         let Some(draft) = self.active_draft_mut() else {
             return;
         };
-        draft.method = MethodChoice::from_label(&entry.method).unwrap_or_default();
-        draft.url = TextEdit::new(entry.url.clone());
-        draft.headers = entry
-            .response_headers
-            .iter()
-            .map(|(name, value)| HeaderRow::new(name.clone(), value.clone()))
-            .collect();
-        if draft.headers.is_empty() {
-            draft.headers.push(HeaderRow::new("", ""));
+        if let Some(request) = entry.request {
+            draft.method = MethodChoice::from_label(&request.method).unwrap_or_default();
+            draft.url = TextEdit::new(request.url);
+            draft.headers = draft::ui_rows(request.headers.into_iter().map(KvPair::from).collect());
+            draft.query_params =
+                draft::ui_rows(request.query_params.into_iter().map(KvPair::from).collect());
+            draft.params = draft::ui_rows(request.params.into_iter().map(KvPair::from).collect());
+            draft.body_type = request.body_type;
+            draft.body = TextEdit::new(request.body);
+        } else {
+            // Legacy history entries without a captured request: restore method and URL only.
+            draft.method = MethodChoice::from_label(&entry.method).unwrap_or_default();
+            draft.url = TextEdit::new(entry.url);
         }
-        draft.body = TextEdit::new(entry.response_body.clone());
         draft.active_tab = RequestTab::Headers;
     }
 
@@ -893,7 +902,9 @@ impl PostmanState {
         let Some(draft) = self.active_draft() else {
             return String::new();
         };
-        crate::curl::generate(draft)
+        let mut vars = self.active_environment_vars();
+        vars.extend(draft.extracted_variables.iter().cloned());
+        crate::curl::generate(&draft.to_spec(), &vars)
     }
 
     pub fn apply_curl_command(&mut self, command: &str) -> Result<(), String> {
@@ -909,6 +920,9 @@ impl PostmanState {
                 .map(|(name, value)| (name.as_str(), value.as_str()))
                 .collect::<Vec<_>>(),
         );
+        draft.query_params =
+            draft::ui_rows(parsed.query_params.into_iter().map(KvPair::from).collect());
+        draft.body_type = parsed.body_type;
         draft.body = TextEdit::new(parsed.body);
         if let Some(method) = parsed.method {
             draft.method = method;

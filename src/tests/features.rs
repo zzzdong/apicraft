@@ -327,10 +327,12 @@ fn cancelled_token_aborts_execute_http() {
     let token = tokio_util::sync::CancellationToken::new();
     token.cancel();
     let result = crate::state::http::execute_http(
-        ::http::Method::GET,
-        "http://127.0.0.1:1/unused".to_owned(),
-        vec![],
-        String::new(),
+        crate::state::CompiledRequest {
+            method: ::http::Method::GET,
+            url: "http://127.0.0.1:1/unused".to_owned(),
+            headers: vec![],
+            body: Vec::new(),
+        },
         AppSettings::default(),
         token,
     );

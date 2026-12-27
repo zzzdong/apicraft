@@ -3,13 +3,13 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anomaly_rune_ui::PickerState;
-use rune::{TextEdit, Waker};
+use rune::Waker;
 use serde::{Deserialize, Serialize};
 
 use crate::state::{
-    ApiKeyLocation, AppSettings, AuthType, BodyType, EnvVarRow, Environment, HeaderRow, KvRow,
-    MethodChoice, PostmanState, RequestDraft, RequestTab, TreeNode, Workspace,
+    ApiKeyLocation, AppSettings, AuthSpec, AuthType, BodyType, EnvVarRow, Environment, KvPair,
+    MethodChoice, PostmanState, RequestDraft, RequestSpec, RequestTab, ResponseVariableSource,
+    ResponseVariableSpec, TreeNode, Workspace,
 };
 
 const STATE_VERSION: u32 = 1;
@@ -29,21 +29,24 @@ struct KvSnapshot {
 }
 
 impl KvSnapshot {
-    fn from_row(row: &KvRow) -> Self {
+    fn from_pair(pair: &KvPair) -> Self {
         Self {
-            name: row.name.text.clone(),
-            value: row.value.text.clone(),
-            is_file: row.is_file,
-            file_path: row.file_path.as_ref().map(|p| p.to_string_lossy().to_string()),
-            file_name: row.file_name.clone(),
-            file_content_type: row.file_content_type.clone(),
+            name: pair.name.clone(),
+            value: pair.value.clone(),
+            is_file: pair.is_file,
+            file_path: pair
+                .file_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().to_string()),
+            file_name: pair.file_name.clone(),
+            file_content_type: pair.file_content_type.clone(),
         }
     }
 
-    fn into_row(self) -> KvRow {
-        KvRow {
-            name: TextEdit::new(self.name),
-            value: TextEdit::new(self.value),
+    fn into_pair(self) -> KvPair {
+        KvPair {
+            name: self.name,
+            value: self.value,
             is_file: self.is_file,
             file_path: self.file_path.map(PathBuf::from),
             file_name: self.file_name,
@@ -103,6 +106,146 @@ struct RequestSnapshot {
     response_variables: Vec<ResponseVariableSnapshot>,
 }
 
+impl RequestSnapshot {
+    fn from_spec(spec: &RequestSpec) -> Self {
+        Self {
+            name: spec.name.clone(),
+            method: spec.method.id().to_owned(),
+            url: spec.url.clone(),
+            active_tab: match spec.active_tab {
+                RequestTab::Headers => "headers",
+                RequestTab::Body => "body",
+                RequestTab::Script => "script",
+                RequestTab::Params => "params",
+                RequestTab::Auth => "auth",
+                RequestTab::Tests => "tests",
+                RequestTab::Variables => "variables",
+            }
+            .to_owned(),
+            headers: spec.headers.iter().map(KvSnapshot::from_pair).collect(),
+            query_params: spec
+                .query_params
+                .iter()
+                .map(KvSnapshot::from_pair)
+                .collect(),
+            params: spec.params.iter().map(KvSnapshot::from_pair).collect(),
+            body_type: spec.body_type.id().to_owned(),
+            description: spec.description.clone(),
+            tags: spec.tags.clone(),
+            auth_type: spec.auth.auth_type.id().to_owned(),
+            auth_username: spec.auth.username.clone(),
+            auth_password: spec.auth.password.clone(),
+            auth_token: spec.auth.token.clone(),
+            auth_api_key: spec.auth.api_key.clone(),
+            auth_api_key_value: spec.auth.api_key_value.clone(),
+            auth_api_key_location: match spec.auth.api_key_location {
+                ApiKeyLocation::Header => "header",
+                ApiKeyLocation::Query => "query",
+            }
+            .to_owned(),
+            body: spec.body.clone(),
+            script_enabled: spec.script_enabled,
+            script: spec.script.clone(),
+            tests_enabled: spec.tests_enabled,
+            tests: spec.tests.clone(),
+            response_variables: spec
+                .response_variables
+                .iter()
+                .map(|v| ResponseVariableSnapshot {
+                    name: v.name.clone(),
+                    source: match v.source {
+                        ResponseVariableSource::JsonPath => "jsonpath",
+                        ResponseVariableSource::Regex => "regex",
+                        ResponseVariableSource::Header => "header",
+                    }
+                    .to_owned(),
+                    expression: v.expression.clone(),
+                })
+                .collect(),
+        }
+    }
+
+    fn into_spec(self) -> RequestSpec {
+        let body_type = BodyType::from_id(&self.body_type);
+        let form_body = matches!(body_type, BodyType::UrlEncoded | BodyType::MultipartForm);
+        // Legacy state files shared `params` between the Params and Body KV tabs.
+        let migrate_legacy_query =
+            self.query_params.is_empty() && !self.params.is_empty() && !form_body;
+        let query_params = if migrate_legacy_query {
+            self.params
+                .iter()
+                .cloned()
+                .map(KvSnapshot::into_pair)
+                .collect()
+        } else {
+            ui_pairs(self.query_params)
+        };
+        let params = if migrate_legacy_query {
+            vec![KvPair::new("", "")]
+        } else {
+            ui_pairs(self.params)
+        };
+        RequestSpec {
+            name: self.name,
+            method: MethodChoice::from_id(&self.method),
+            url: self.url,
+            active_tab: match self.active_tab.as_str() {
+                "body" => RequestTab::Body,
+                "script" => RequestTab::Script,
+                "params" => RequestTab::Params,
+                "auth" => RequestTab::Auth,
+                "tests" => RequestTab::Tests,
+                "variables" => RequestTab::Variables,
+                _ => RequestTab::Headers,
+            },
+            headers: ui_pairs(self.headers),
+            query_params,
+            params,
+            body_type,
+            body: self.body,
+            description: self.description,
+            tags: self.tags,
+            auth: AuthSpec {
+                auth_type: AuthType::from_id(&self.auth_type),
+                username: self.auth_username,
+                password: self.auth_password,
+                token: self.auth_token,
+                api_key: self.auth_api_key,
+                api_key_value: self.auth_api_key_value,
+                api_key_location: match self.auth_api_key_location.as_str() {
+                    "query" => ApiKeyLocation::Query,
+                    _ => ApiKeyLocation::Header,
+                },
+            },
+            script_enabled: self.script_enabled,
+            script: self.script,
+            tests_enabled: self.tests_enabled,
+            tests: self.tests,
+            response_variables: self
+                .response_variables
+                .into_iter()
+                .map(|v| ResponseVariableSpec {
+                    name: v.name,
+                    source: match v.source.as_str() {
+                        "regex" => ResponseVariableSource::Regex,
+                        "header" => ResponseVariableSource::Header,
+                        _ => ResponseVariableSource::JsonPath,
+                    },
+                    expression: v.expression,
+                })
+                .collect(),
+        }
+    }
+}
+
+fn ui_pairs(snaps: Vec<KvSnapshot>) -> Vec<KvPair> {
+    let mut pairs: Vec<KvPair> = snaps.into_iter().map(KvSnapshot::into_pair).collect();
+    if pairs.is_empty() {
+        pairs.push(KvPair::new("", ""));
+    }
+    pairs
+}
+
 #[derive(Serialize, Deserialize)]
 struct TreeNodeSnapshot {
     id: u64,
@@ -139,61 +282,7 @@ impl TreeNodeSnapshot {
                 node_type: "request".to_owned(),
                 expanded: None,
                 children: Vec::new(),
-                draft: Some(RequestSnapshot {
-                    name: draft.name.clone(),
-                    method: draft.method.id().to_owned(),
-                    url: draft.url.text.clone(),
-                    active_tab: match draft.active_tab {
-                        RequestTab::Headers => "headers",
-                        RequestTab::Body => "body",
-                        RequestTab::Script => "script",
-                        RequestTab::Params => "params",
-                        RequestTab::Auth => "auth",
-                        RequestTab::Tests => "tests",
-                        RequestTab::Variables => "variables",
-                    }
-                    .to_owned(),
-                    headers: draft.headers.iter().map(KvSnapshot::from_row).collect(),
-                    query_params: draft
-                        .query_params
-                        .iter()
-                        .map(KvSnapshot::from_row)
-                        .collect(),
-                    params: draft.params.iter().map(KvSnapshot::from_row).collect(),
-                    body_type: draft.body_type.id().to_owned(),
-                    description: draft.description.text.clone(),
-                    tags: draft.tags.clone(),
-                    auth_type: draft.auth.auth_type.clone().id().to_owned(),
-                    auth_username: draft.auth.username.text.clone(),
-                    auth_password: draft.auth.password.text.clone(),
-                    auth_token: draft.auth.token.text.clone(),
-                    auth_api_key: draft.auth.api_key.text.clone(),
-                    auth_api_key_value: draft.auth.api_key_value.text.clone(),
-                    auth_api_key_location: match draft.auth.api_key_location {
-                        crate::state::ApiKeyLocation::Header => "header",
-                        crate::state::ApiKeyLocation::Query => "query",
-                    }
-                    .to_owned(),
-                    body: draft.body.text.clone(),
-                    script_enabled: draft.script_enabled,
-                    script: draft.script.text.clone(),
-                    tests_enabled: draft.tests_enabled,
-                    tests: draft.tests.text.clone(),
-                    response_variables: draft
-                        .response_variables
-                        .iter()
-                        .map(|v| ResponseVariableSnapshot {
-                            name: v.name.text.clone(),
-                            source: match v.source {
-                                crate::state::ResponseVariableSource::JsonPath => "jsonpath",
-                                crate::state::ResponseVariableSource::Regex => "regex",
-                                crate::state::ResponseVariableSource::Header => "header",
-                            }
-                            .to_owned(),
-                            expression: v.expression.text.clone(),
-                        })
-                        .collect(),
-                }),
+                draft: Some(RequestSnapshot::from_spec(&draft.to_spec())),
             },
         }
     }
@@ -215,97 +304,8 @@ impl TreeNodeSnapshot {
         let snap = self
             .draft
             .ok_or_else(|| format!("Request node '{}' has no draft data", self.name))?;
-        let mut draft = RequestDraft::new(snap.name, waker);
-        draft.method = MethodChoice::from_id(&snap.method);
-        draft.url = rune::TextEdit::new(snap.url);
-        draft.active_tab = match snap.active_tab.as_str() {
-            "body" => RequestTab::Body,
-            "script" => RequestTab::Script,
-            "params" => RequestTab::Params,
-            "auth" => RequestTab::Auth,
-            "tests" => RequestTab::Tests,
-            "variables" => RequestTab::Variables,
-            _ => RequestTab::Headers,
-        };
-        draft.headers = snap
-            .headers
-            .into_iter()
-            .map(KvSnapshot::into_row)
-            .collect::<Vec<HeaderRow>>();
-        if draft.headers.is_empty() {
-            draft.headers.push(HeaderRow::new("", ""));
-        }
-        draft.body_type = BodyType::from_id(&snap.body_type);
-        let form_body = matches!(
-            draft.body_type,
-            BodyType::UrlEncoded | BodyType::MultipartForm
-        );
-        // Legacy state files shared `params` between the Params and Body KV tabs.
-        let migrate_legacy_query =
-            snap.query_params.is_empty() && !snap.params.is_empty() && !form_body;
-        draft.query_params = if migrate_legacy_query {
-            snap.params
-                .iter()
-                .cloned()
-                .map(KvSnapshot::into_row)
-                .collect()
-        } else {
-            let mut rows: Vec<HeaderRow> = snap
-                .query_params
-                .into_iter()
-                .map(KvSnapshot::into_row)
-                .collect();
-            if rows.is_empty() {
-                rows.push(HeaderRow::new("", ""));
-            }
-            rows
-        };
-        draft.params = if migrate_legacy_query {
-            vec![HeaderRow::new("", "")]
-        } else {
-            let mut rows: Vec<HeaderRow> = snap
-                .params
-                .into_iter()
-                .map(KvSnapshot::into_row)
-                .collect();
-            if rows.is_empty() {
-                rows.push(HeaderRow::new("", ""));
-            }
-            rows
-        };
-        draft.description = rune::TextEdit::new(snap.description.clone());
-        draft.tags = snap.tags.clone();
-        draft.auth.auth_type = AuthType::from_id(&snap.auth_type);
-        draft.auth.username = rune::TextEdit::new(snap.auth_username.clone());
-        draft.auth.password = rune::TextEdit::new(snap.auth_password.clone());
-        draft.auth.token = rune::TextEdit::new(snap.auth_token.clone());
-        draft.auth.api_key = rune::TextEdit::new(snap.auth_api_key.clone());
-        draft.auth.api_key_value = rune::TextEdit::new(snap.auth_api_key_value.clone());
-        draft.auth.api_key_location = match snap.auth_api_key_location.as_str() {
-            "query" => ApiKeyLocation::Query,
-            _ => ApiKeyLocation::Header,
-        };
-        draft.body = rune::TextEdit::new(snap.body);
-        draft.script_enabled = snap.script_enabled;
-        draft.script = rune::TextEdit::new(snap.script);
-        draft.tests_enabled = snap.tests_enabled;
-        draft.tests = rune::TextEdit::new(snap.tests);
-        draft.response_variables = snap
-            .response_variables
-            .into_iter()
-            .map(|v| crate::state::ResponseVariable::new(
-                v.name,
-                match v.source.as_str() {
-                    "regex" => crate::state::ResponseVariableSource::Regex,
-                    "header" => crate::state::ResponseVariableSource::Header,
-                    _ => crate::state::ResponseVariableSource::JsonPath,
-                },
-                v.expression,
-            ))
-            .collect();
-        draft.variable_pickers = (0..draft.response_variables.len())
-            .map(|_| PickerState::new())
-            .collect();
+        let mut draft = RequestDraft::new(snap.name.clone(), waker.clone());
+        draft.apply_spec(snap.into_spec(), waker);
         Ok(TreeNode::Request {
             id: self.id,
             name: self.name,
@@ -350,7 +350,11 @@ impl WorkspaceSnapshot {
                 .map(|env| EnvironmentSnapshot {
                     id: env.id,
                     name: env.name.clone(),
-                    vars: env.vars.iter().map(KvSnapshot::from_row).collect(),
+                    vars: env
+                        .vars
+                        .iter()
+                        .map(|row| KvSnapshot::from_pair(&row.to_pair()))
+                        .collect(),
                 })
                 .collect(),
         }
@@ -371,8 +375,9 @@ impl WorkspaceSnapshot {
                 vars: env
                     .vars
                     .into_iter()
-                    .map(KvSnapshot::into_row)
-                    .collect::<Vec<EnvVarRow>>(),
+                    .map(KvSnapshot::into_pair)
+                    .map(EnvVarRow::from)
+                    .collect(),
             })
             .collect();
         Ok(Workspace {
@@ -643,6 +648,8 @@ fn renumber_ids(node: &mut TreeNode, next_id: &mut u64) {
 mod tests {
     use super::*;
     use crate::state::ResponseView;
+    use anomaly_rune_ui::PickerState;
+    use rune::TextEdit;
 
     #[test]
     fn state_roundtrip_preserves_requests_environments_and_settings() {
@@ -718,6 +725,7 @@ mod tests {
                 headers: vec![],
                 duration_ms: 0,
                 test_results: vec![],
+                final_url: None,
             });
         }
         let json = serde_json::to_string(&state.snapshot()).expect("serialize");

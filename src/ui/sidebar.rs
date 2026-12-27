@@ -2,25 +2,20 @@
 
 use std::f32::consts::FRAC_PI_2;
 
-use anomaly_rune_ui::{surface, Paint, SurfaceLevel, Tone};
+use anomaly_rune_ui::{Paint, SurfaceLevel, Tone, surface};
 use rune::{
-    Color, DragPayload, El, FileDialogOptions, PointerEvent, PayloadHover, PayloadHoverPhase,
+    Color, DragPayload, El, FileDialogOptions, PayloadHover, PayloadHoverPhase, PointerEvent,
     ScrollSpec, Tx, col, el, icon, row, text,
 };
 use rune_kit::IconButtonVariant;
 use rune_theme_opencode::icons;
 
-use crate::state::{Dialog, DragItem, DragTarget, MethodChoice, PostmanState, SidebarTab, TreeNode};
-use crate::ui::{hairline, icon_btn, method_color, pickers::workspace_picker, status_tone};
 use crate::openapi;
 use crate::postman;
+use crate::state::{Dialog, DragItem, DragTarget, PostmanState, SidebarTab, TreeNode};
+use crate::ui::{hairline, icon_btn, method_color, pickers::workspace_picker};
 
-pub(crate) fn tree_row_fill(
-    p: Paint,
-    selected: bool,
-    active: bool,
-    is_drag_target: bool,
-) -> Color {
+pub(crate) fn tree_row_fill(p: Paint, selected: bool, active: bool, is_drag_target: bool) -> Color {
     if active {
         p.k.c.bg_accent.alpha(0.14)
     } else if selected {
@@ -99,21 +94,26 @@ pub(crate) fn tree_rows(nodes: &[TreeNode], depth: usize, s: &PostmanState, p: P
                             }
                         })
                         // Hover feedback: highlight this folder as the drop target.
-                        .on_payload_hover(move |s: &mut PostmanState, hover: &PayloadHover, _tx: &mut Tx| {
-                            match hover.phase() {
-                                PayloadHoverPhase::Enter | PayloadHoverPhase::Over => {
-                                    s.set_drag_target(Some(DragTarget::IntoFolder(id)));
-                                }
-                                PayloadHoverPhase::Leave => {
-                                    if s.drag_target == Some(DragTarget::IntoFolder(id)) {
-                                        s.clear_drag_target();
+                        .on_payload_hover(
+                            move |s: &mut PostmanState, hover: &PayloadHover, _tx: &mut Tx| {
+                                match hover.phase() {
+                                    PayloadHoverPhase::Enter | PayloadHoverPhase::Over => {
+                                        s.set_drag_target(Some(DragTarget::IntoFolder(id)));
+                                    }
+                                    PayloadHoverPhase::Leave => {
+                                        if s.drag_target == Some(DragTarget::IntoFolder(id)) {
+                                            s.clear_drag_target();
+                                        }
                                     }
                                 }
-                            }
-                        })
+                            },
+                        )
                         // Drop: move the dragged request or folder into this folder.
                         .on_payload_drop(
-                            move |s: &mut PostmanState, p: &DragPayload, _point: PointerEvent, tx: &mut Tx| {
+                            move |s: &mut PostmanState,
+                                  p: &DragPayload,
+                                  _point: PointerEvent,
+                                  tx: &mut Tx| {
                                 if let Some(item) = p.downcast_ref::<DragItem>() {
                                     s.move_node(
                                         match item {
@@ -184,21 +184,26 @@ pub(crate) fn tree_rows(nodes: &[TreeNode], depth: usize, s: &PostmanState, p: P
                             }
                         })
                         // Hover feedback: highlight the slot just before this request.
-                        .on_payload_hover(move |s: &mut PostmanState, hover: &PayloadHover, _tx: &mut Tx| {
-                            match hover.phase() {
-                                PayloadHoverPhase::Enter | PayloadHoverPhase::Over => {
-                                    s.set_drag_target(Some(DragTarget::Before(id)));
-                                }
-                                PayloadHoverPhase::Leave => {
-                                    if s.drag_target == Some(DragTarget::Before(id)) {
-                                        s.clear_drag_target();
+                        .on_payload_hover(
+                            move |s: &mut PostmanState, hover: &PayloadHover, _tx: &mut Tx| {
+                                match hover.phase() {
+                                    PayloadHoverPhase::Enter | PayloadHoverPhase::Over => {
+                                        s.set_drag_target(Some(DragTarget::Before(id)));
+                                    }
+                                    PayloadHoverPhase::Leave => {
+                                        if s.drag_target == Some(DragTarget::Before(id)) {
+                                            s.clear_drag_target();
+                                        }
                                     }
                                 }
-                            }
-                        })
+                            },
+                        )
                         // Drop: move the dragged item to just before this request.
                         .on_payload_drop(
-                            move |s: &mut PostmanState, p: &DragPayload, _point: PointerEvent, tx: &mut Tx| {
+                            move |s: &mut PostmanState,
+                                  p: &DragPayload,
+                                  _point: PointerEvent,
+                                  tx: &mut Tx| {
                                 if let Some(item) = p.downcast_ref::<DragItem>() {
                                     s.move_node(
                                         match item {
@@ -219,6 +224,36 @@ pub(crate) fn tree_rows(nodes: &[TreeNode], depth: usize, s: &PostmanState, p: P
     out
 }
 
+/// Maps an optional file dialog result through a fallible operation.
+fn map_file_result<T, E: std::fmt::Display>(
+    result: Result<Option<std::path::PathBuf>, E>,
+    f: impl FnOnce(std::path::PathBuf) -> Result<T, String>,
+) -> Result<Option<T>, String> {
+    match result.map_err(|err| err.to_string())? {
+        Some(path) => f(path).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// Presents the outcome of a file dialog as a message modal.
+fn show_file_result(
+    s: &mut PostmanState,
+    result: Result<Option<(String, String)>, String>,
+    tx: &mut Tx,
+) {
+    match result {
+        Ok(Some((title, body))) => s.dialog = Some(Dialog::Message { title, body }),
+        Ok(None) => {}
+        Err(err) => {
+            s.dialog = Some(Dialog::Message {
+                title: "File operation failed".to_owned(),
+                body: err,
+            });
+        }
+    }
+    tx.instant();
+}
+
 fn import_workspace(_s: &mut PostmanState, tx: &mut Tx) {
     let options = FileDialogOptions {
         title: "Import workspace".to_owned(),
@@ -226,24 +261,18 @@ fn import_workspace(_s: &mut PostmanState, tx: &mut Tx) {
     }
     .filter("APICraft workspace", &["json"]);
     tx.open_file(options, |s: &mut PostmanState, result, tx| {
-        let message = match result {
-            Ok(Some(path)) => match std::fs::read_to_string(&path) {
-                Ok(text) => match s.import_workspace_json(&text) {
-                    Ok(name) => Some((
+        let outcome = map_file_result(result, |path| {
+            std::fs::read_to_string(&path)
+                .map_err(|err| err.to_string())
+                .and_then(|text| s.import_workspace_json(&text))
+                .map(|name| {
+                    (
                         "Workspace imported".to_owned(),
                         format!("Imported '{name}'."),
-                    )),
-                    Err(err) => Some(("Import failed".to_owned(), err)),
-                },
-                Err(err) => Some(("Import failed".to_owned(), err.to_string())),
-            },
-            Ok(None) => None,
-            Err(err) => Some(("Import failed".to_owned(), err.to_string())),
-        };
-        if let Some((title, body)) = message {
-            s.dialog = Some(Dialog::Message { title, body });
-        }
-        tx.instant();
+                    )
+                })
+        });
+        show_file_result(s, outcome, tx);
     });
 }
 
@@ -254,30 +283,22 @@ fn import_openapi(_s: &mut PostmanState, tx: &mut Tx) {
     }
     .filter("OpenAPI / Swagger", &["json", "yaml", "yml"]);
     tx.open_file(options, move |s: &mut PostmanState, result, tx| {
-        let message = match result {
-            Ok(Some(path)) => match openapi::import_openapi_file(s, &path) {
-                Ok(folder_id) => {
-                    let folder = s
-                        .active_workspace()
-                        .tree
-                        .iter()
-                        .find(|node| node.id() == folder_id)
-                        .map(|node| node.name().to_owned())
-                        .unwrap_or_else(|| "Imported from OpenAPI".to_owned());
-                    Some((
-                        "OpenAPI imported".to_owned(),
-                        format!("Imported into folder '{folder}'."),
-                    ))
-                }
-                Err(err) => Some(("Import failed".to_owned(), err)),
-            },
-            Ok(None) => None,
-            Err(err) => Some(("Import failed".to_owned(), err.to_string())),
-        };
-        if let Some((title, body)) = message {
-            s.dialog = Some(Dialog::Message { title, body });
-        }
-        tx.instant();
+        let outcome = map_file_result(result, |path| {
+            openapi::import_openapi_file(s, &path).map(|folder_id| {
+                let folder = s
+                    .active_workspace()
+                    .tree
+                    .iter()
+                    .find(|node| node.id() == folder_id)
+                    .map(|node| node.name().to_owned())
+                    .unwrap_or_else(|| "Imported from OpenAPI".to_owned());
+                (
+                    "OpenAPI imported".to_owned(),
+                    format!("Imported into folder '{folder}'."),
+                )
+            })
+        });
+        show_file_result(s, outcome, tx);
     });
 }
 
@@ -288,30 +309,22 @@ fn import_postman(_s: &mut PostmanState, tx: &mut Tx) {
     }
     .filter("Postman Collection", &["json"]);
     tx.open_file(options, move |s: &mut PostmanState, result, tx| {
-        let message = match result {
-            Ok(Some(path)) => match postman::import_postman_file(s, &path) {
-                Ok((folder_id, name)) => {
-                    let folder = s
-                        .active_workspace()
-                        .tree
-                        .iter()
-                        .find(|node| node.id() == folder_id)
-                        .map(|node| node.name().to_owned())
-                        .unwrap_or_else(|| name.clone());
-                    Some((
-                        "Postman collection imported".to_owned(),
-                        format!("Imported into folder '{folder}'."),
-                    ))
-                }
-                Err(err) => Some(("Import failed".to_owned(), err)),
-            },
-            Ok(None) => None,
-            Err(err) => Some(("Import failed".to_owned(), err.to_string())),
-        };
-        if let Some((title, body)) = message {
-            s.dialog = Some(Dialog::Message { title, body });
-        }
-        tx.instant();
+        let outcome = map_file_result(result, |path| {
+            postman::import_postman_file(s, &path).map(|(folder_id, name)| {
+                let folder = s
+                    .active_workspace()
+                    .tree
+                    .iter()
+                    .find(|node| node.id() == folder_id)
+                    .map(|node| node.name().to_owned())
+                    .unwrap_or(name);
+                (
+                    "Postman collection imported".to_owned(),
+                    format!("Imported into folder '{folder}'."),
+                )
+            })
+        });
+        show_file_result(s, outcome, tx);
     });
 }
 
@@ -346,21 +359,17 @@ fn export_workspace(s: &mut PostmanState, tx: &mut Tx) {
     .filter("APICraft workspace", &["json"])
     .confirm_label("Export");
     tx.save_file(options, move |s: &mut PostmanState, result, tx| {
-        let message = match result {
-            Ok(Some(path)) => match std::fs::write(&path, &json) {
-                Ok(()) => Some((
-                    "Workspace exported".to_owned(),
-                    format!("Saved to {}", path.display()),
-                )),
-                Err(err) => Some(("Export failed".to_owned(), err.to_string())),
-            },
-            Ok(None) => None,
-            Err(err) => Some(("Export failed".to_owned(), err.to_string())),
-        };
-        if let Some((title, body)) = message {
-            s.dialog = Some(Dialog::Message { title, body });
-        }
-        tx.instant();
+        let outcome = map_file_result(result, |path| {
+            std::fs::write(&path, &json)
+                .map(|()| {
+                    (
+                        "Workspace exported".to_owned(),
+                        format!("Saved to {}", path.display()),
+                    )
+                })
+                .map_err(|err| err.to_string())
+        });
+        show_file_result(s, outcome, tx);
     });
 }
 
@@ -492,23 +501,19 @@ fn workspace_io(p: Paint) -> El {
 
 /// History tab actions.
 fn history_actions(p: Paint) -> El {
-    row()
-        .key("history-actions")
-        .gap(6.0)
-        .center_y()
-        .child(
-            icon_btn(
-                &icons::TRASH,
-                "Clear history",
-                IconButtonVariant::GhostDanger,
-            )
-            .on_press(|s: &mut PostmanState, tx: &mut Tx| {
-                s.history.clear();
-                tx.instant();
-            })
-            .build(p.k)
-            .key("clear-history"),
+    row().key("history-actions").gap(6.0).center_y().child(
+        icon_btn(
+            &icons::TRASH,
+            "Clear history",
+            IconButtonVariant::GhostDanger,
         )
+        .on_press(|s: &mut PostmanState, tx: &mut Tx| {
+            s.history.clear();
+            tx.instant();
+        })
+        .build(p.k)
+        .key("clear-history"),
+    )
 }
 
 /// History list panel for sidebar tab.
@@ -527,119 +532,6 @@ fn history_panel(s: &PostmanState, p: Paint) -> El {
         )
         .child(history_actions(p));
 
-    let content: El = if s.history.is_empty() {
-        col()
-            .key("history-empty")
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .items_center()
-            .justify_center()
-            .gap(8.0)
-            .px(24.0)
-            .child(
-                text("No request history yet")
-                    .key("history-empty-text")
-                    .font(p.row_title())
-                    .color(p.muted()),
-            )
-            .child(
-                text("Send requests to see them here.")
-                    .key("history-empty-desc")
-                    .font(p.description())
-                    .color(p.faint()),
-            )
-    } else {
-        let entries: Vec<El> = s
-            .history
-            .iter()
-            .rev() // newest first
-            .enumerate()
-            .map(|(index, entry)| {
-                let tone = status_tone(entry.status_code);
-                let id = entry.id;
-                let url = entry.url.clone();
-                let method = entry.method.clone();
-                let status = if entry.status_code == 0 {
-                    "Failed".to_owned()
-                } else {
-                    format!("{} {}", entry.status_code, entry.status_reason)
-                };
-                row()
-                    .key(format!("history-row-{index}"))
-                    .w_full()
-                    .px(10.0)
-                    .py(6.0)
-                    .gap(8.0)
-                    .center_y()
-                    .fill(Color::WHITE.alpha(0.0))
-                    .radius(p.m.radii.sm)
-                    .continuous_corners()
-                    .child(
-                        col()
-                            .key("history-row-main")
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .gap(2.0)
-                            .child(
-                                row()
-                                    .key("history-row-meta")
-                                    .gap(8.0)
-                                    .center_y()
-                                    .child(
-                                        text(method.clone())
-                                            .key("history-method")
-                                            .font(p.meta())
-                                            .color(method_color(
-                                                p,
-                                                MethodChoice::from_label(&method)
-                                                    .unwrap_or_default(),
-                                            )),
-                                    )
-                                    .child(
-                                        text(status)
-                                            .key("history-status")
-                                            .font(p.meta())
-                                            .color(p.tone(tone)),
-                                    ),
-                            )
-                            .child(
-                                text(url)
-                                    .key("history-url")
-                                    .font(p.row_title())
-                                    .color(p.text())
-                                    .w_full()
-                                    .truncate(),
-                            ),
-                    )
-                    .on_press(move |s: &mut PostmanState, tx: &mut Tx| {
-                        s.replay_history_entry(id);
-                        tx.instant();
-                    })
-            })
-            .collect();
-
-        let list = col()
-            .key("history-list")
-            .w_full()
-            .gap(2.0)
-            .pb(6.0)
-            .children(entries);
-        let viewport = col()
-            .key("history-viewport")
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .scroll(ScrollSpec {
-                stick_bottom: false,
-            })
-            .child(list);
-        rune_kit::scroll_bar(p.k, "history-area", "history-viewport", viewport)
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-    };
-
     let body = col()
         .key("history-body")
         .w_full()
@@ -649,7 +541,7 @@ fn history_panel(s: &PostmanState, p: Paint) -> El {
         .px(12.0)
         .py(10.0)
         .child(header)
-        .child(content);
+        .child(crate::ui::history_list(s, p, false, None));
 
     surface::apply(body, p, SurfaceLevel::Card, p.m.radii.lg)
 }
@@ -694,20 +586,16 @@ fn environment_panel(s: &PostmanState, p: Paint) -> El {
         })
         .collect();
 
-    let env_header_actions = row()
-        .key("env-header-actions")
-        .gap(6.0)
-        .center_y()
-        .child(
-            icon_btn(
-                &icons::PLUS,
-                "New environment",
-                IconButtonVariant::GhostMuted,
-            )
-            .on_press(|s: &mut PostmanState| s.open_environment_dialog(None))
-            .build(p.k)
-            .key("new-environment"),
-        );
+    let env_header_actions = row().key("env-header-actions").gap(6.0).center_y().child(
+        icon_btn(
+            &icons::PLUS,
+            "New environment",
+            IconButtonVariant::GhostMuted,
+        )
+        .on_press(|s: &mut PostmanState| s.open_environment_dialog(None))
+        .build(p.k)
+        .key("new-environment"),
+    );
 
     let env_list = col()
         .key("env-list")
@@ -902,32 +790,39 @@ pub(crate) fn sidebar(s: &PostmanState, p: Paint, layer: &mut Vec<El>) -> El {
                                 p.is::<DragItem>()
                             })
                             // Hover feedback: highlight the root level as the drop target.
-                            .on_payload_hover(move |s: &mut PostmanState, hover: &PayloadHover, _tx: &mut Tx| {
-                                match hover.phase() {
-                                    PayloadHoverPhase::Enter | PayloadHoverPhase::Over => {
-                                        s.set_drag_target(Some(DragTarget::Root));
-                                    }
-                                    PayloadHoverPhase::Leave => {
-                                        if s.drag_target == Some(DragTarget::Root) {
-                                            s.clear_drag_target();
+                            .on_payload_hover(
+                                move |s: &mut PostmanState, hover: &PayloadHover, _tx: &mut Tx| {
+                                    match hover.phase() {
+                                        PayloadHoverPhase::Enter | PayloadHoverPhase::Over => {
+                                            s.set_drag_target(Some(DragTarget::Root));
+                                        }
+                                        PayloadHoverPhase::Leave => {
+                                            if s.drag_target == Some(DragTarget::Root) {
+                                                s.clear_drag_target();
+                                            }
                                         }
                                     }
-                                }
-                            })
+                                },
+                            )
                             // Drop on the empty tree area: move the item to the root level.
-                            .on_payload_drop(move |s: &mut PostmanState, p: &DragPayload, _point: PointerEvent, tx: &mut Tx| {
-                                if let Some(item) = p.downcast_ref::<DragItem>() {
-                                    s.move_node(
-                                        match item {
-                                            DragItem::Request(src_id) => *src_id,
-                                            DragItem::Folder(src_id) => *src_id,
-                                        },
-                                        DragTarget::Root,
-                                    );
-                                }
-                                s.clear_drag_target();
-                                tx.instant();
-                            })
+                            .on_payload_drop(
+                                move |s: &mut PostmanState,
+                                      p: &DragPayload,
+                                      _point: PointerEvent,
+                                      tx: &mut Tx| {
+                                    if let Some(item) = p.downcast_ref::<DragItem>() {
+                                        s.move_node(
+                                            match item {
+                                                DragItem::Request(src_id) => *src_id,
+                                                DragItem::Folder(src_id) => *src_id,
+                                            },
+                                            DragTarget::Root,
+                                        );
+                                    }
+                                    s.clear_drag_target();
+                                    tx.instant();
+                                },
+                            )
                             .children(tree_rows(&s.active_workspace().tree, 0, s, p)),
                     ),
             ),

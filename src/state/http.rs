@@ -8,14 +8,12 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use bytes::Bytes;
 use http_body::Body as _;
-use http_body_util::Full;
 use rune_psychoscript::{Script, ScriptOptions, Sources, Val};
 use tokio_util::sync::CancellationToken;
 
 use crate::state::{
-    AppSettings, HeaderRow, MAX_PREVIEW_BYTES, ResponseView, SCRIPT_MEMORY_LIMIT,
+    AppSettings, CompiledRequest, MAX_PREVIEW_BYTES, ResponseView, SCRIPT_MEMORY_LIMIT,
     SCRIPT_TIME_LIMIT, ScriptEffects,
 };
 
@@ -28,14 +26,14 @@ fn is_redirect(status: u16) -> bool {
     matches!(status, 301 | 302 | 303 | 307 | 308)
 }
 
-/// Resolves a `Location` header value against the base request URI. Absolute URIs are used as-is;
-/// path-absolute and relative references are resolved against the base scheme, host and path.
+/// Resolves a `Location` header value against the base request URI (RFC 3986 §5.2 subset).
 fn resolve_redirect_location(base: &http::Uri, location: &str) -> Option<http::Uri> {
     let location = location.trim();
     if location.is_empty() {
         return None;
     }
-    if location.starts_with("http://") || location.starts_with("https://") {
+    let lower = location.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
         return location.parse::<http::Uri>().ok();
     }
     let scheme = base.scheme_str()?;
@@ -50,9 +48,13 @@ fn resolve_redirect_location(base: &http::Uri, location: &str) -> Option<http::U
         if auth.is_empty() {
             return None;
         }
-        return format!("{scheme}://{auth}/{path}").parse::<http::Uri>().ok();
+        return format!("{scheme}://{auth}/{path}")
+            .parse::<http::Uri>()
+            .ok();
     } else if location.starts_with('/') {
         location.to_owned()
+    } else if let Some(query) = location.strip_prefix('?') {
+        format!("{}?{query}", base.path())
     } else {
         // Relative reference: resolve against the directory of the base path.
         let mut dir = base.path();
@@ -63,52 +65,37 @@ fn resolve_redirect_location(base: &http::Uri, location: &str) -> Option<http::U
         }
         format!("{dir}{location}")
     };
-    format!("{scheme}://{authority}{path}").parse::<http::Uri>().ok()
+    format!("{scheme}://{authority}{path}")
+        .parse::<http::Uri>()
+        .ok()
 }
 
-/// Runs one request inside the shared tokio runtime; cancels cleanly on `cancel` or timeout.
+/// Runs one compiled request inside the shared tokio runtime; cancels cleanly on `cancel` or timeout.
 pub(crate) fn execute_http(
-    method: http::Method,
-    url: String,
-    headers: Vec<(String, String)>,
-    body: String,
+    compiled: CompiledRequest,
     settings: AppSettings,
     cancel: CancellationToken,
 ) -> Result<ResponseView, String> {
     crate::net::runtime().block_on(async move {
         let start = std::time::Instant::now();
-        let mut method = method;
-        let mut url = url;
-        let mut headers = headers;
-        let mut body = body;
+        let mut compiled = compiled;
 
         let client = crate::net::client::build_client(&settings)?;
         let deadline = tokio::time::Instant::now() + settings.request_timeout();
 
         let mut followed = 0usize;
         let response = loop {
-            let uri: http::Uri = url
+            let uri: http::Uri = compiled
+                .url
                 .parse()
-                .map_err(|err| format!("Invalid request URL '{url}': {err}"))?;
+                .map_err(|err| format!("Invalid request URL '{}': {err}", compiled.url))?;
             if !matches!(uri.scheme(), Some(s) if s == &http::uri::Scheme::HTTP || s == &http::uri::Scheme::HTTPS)
                 || uri.host().is_none()
             {
                 return Err("Only http:// and https:// URLs are supported.".to_owned());
             }
 
-            let mut builder = http::Request::builder().method(method.clone()).uri(uri.clone());
-            for (name, value) in &headers {
-                builder = builder.header(
-                    http::header::HeaderName::try_from(name.as_str())
-                        .map_err(|err| format!("Invalid header name '{name}': {err}"))?,
-                    http::header::HeaderValue::from_str(value)
-                        .map_err(|err| format!("Invalid header value for '{name}': {err}"))?,
-                );
-            }
-            let request = builder
-                .body(Full::new(Bytes::from(body.clone())))
-                .map_err(|err| format!("Invalid request: {err}"))?;
-
+            let request = compiled.clone().into_http_request()?;
             let response = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err("Request cancelled".to_owned()),
@@ -138,17 +125,20 @@ pub(crate) fn execute_http(
                     && uri.port_u16() == next_uri.port_u16()
                     && uri.scheme() == next_uri.scheme();
                 if (301..=303).contains(&status_code) {
-                    method = http::Method::GET;
-                    body = String::new();
-                    headers.retain(|(name, _)| !name.eq_ignore_ascii_case("content-type"));
+                    compiled.method = http::Method::GET;
+                    compiled.body.clear();
+                    compiled.headers.retain(|(name, _)| {
+                        !name.eq_ignore_ascii_case("content-type")
+                            && !name.eq_ignore_ascii_case("content-length")
+                    });
                 }
                 if !same_origin {
-                    headers.retain(|(name, _)| {
+                    compiled.headers.retain(|(name, _)| {
                         !name.eq_ignore_ascii_case("authorization")
                             && !name.eq_ignore_ascii_case("cookie")
                     });
                 }
-                url = next_uri.to_string();
+                compiled.url = next_uri.to_string();
                 continue;
             }
             break response;
@@ -248,6 +238,7 @@ pub(crate) fn execute_http(
             headers: response_headers,
             duration_ms: start.elapsed().as_millis() as u64,
             test_results: vec![],
+            final_url: Some(compiled.url),
         })
     })
 }
@@ -510,18 +501,6 @@ pub fn substitute_variables(input: &str, vars: &[(String, String)]) -> String {
     }
     out.push_str(rest);
     out
-}
-
-pub(crate) fn collect_headers(rows: &[HeaderRow]) -> Vec<(String, String)> {
-    rows.iter()
-        .filter_map(|row| {
-            let name = row.name.text.trim();
-            if name.is_empty() {
-                return None;
-            }
-            Some((name.to_owned(), row.value.text.trim().to_owned()))
-        })
-        .collect()
 }
 
 pub(crate) fn set_header(headers: &mut Vec<(String, String)>, name: String, value: String) {

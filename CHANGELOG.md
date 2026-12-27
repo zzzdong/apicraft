@@ -4,6 +4,21 @@ All notable changes to APICraft will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+- Introduced a canonical `RequestSpec` / `CompiledRequest` model (`src/state/spec.rs`) as the single source of truth for persistence, cloning, imports, cURL export and code generation; removed duplicated field-by-field request conversions.
+- HTTP execution now consumes compiled requests (binary-safe `Vec<u8>` bodies) and tracks the final URL after redirects for cookie scoping.
+- Unified Headers/Params editors, history panels and file-import result handling in the UI; response tab state is now a typed enum; all four code-generation targets are selectable from the app bar.
+
+### Fixed
+- Multipart file uploads now preserve binary bytes and report unreadable files instead of embedding an error string in the body.
+- Cookie jar parses `Path`, `Domain`, `Max-Age`, `Expires`, `Secure` and `HttpOnly`, applies `Set-Cookie` once per response, and uses the final redirected URL.
+- History replay restores the captured request (method, URL, headers, query, body) instead of copying response headers/body into the request editor.
+- Digest auth qop selection and RFC 2617 no-qop response hash; proxy CONNECT reads byte-exactly so TLS handshake bytes are never buffered away.
+- Code generation handles auth, form/multipart bodies, query parameters and escaping; generated Go no longer shadows `net/url`.
+- Swagger 2.0 documents, path-level parameters and request-body examples are supported on import; cURL `-G` query parameters are preserved.
+
 ## [0.0.1] - 2026-12-25
 
 ### Added

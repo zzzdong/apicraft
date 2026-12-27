@@ -1,7 +1,19 @@
-use super::http::{append_query, collect_headers, run_pre_request_script, substitute_variables};
+use super::http::{append_query, run_pre_request_script, substitute_variables};
 use ::http::Method;
 
 use super::*;
+
+fn collect_headers(rows: &[HeaderRow]) -> Vec<(String, String)> {
+    rows.iter()
+        .filter_map(|row| {
+            let name = row.name.text.trim();
+            if name.is_empty() {
+                return None;
+            }
+            Some((name.to_owned(), row.value.text.trim().to_owned()))
+        })
+        .collect()
+}
 
 #[test]
 fn method_list_covers_all_standard_http_methods() {
@@ -186,7 +198,9 @@ fn clone_node_copies_requests_and_folders_with_new_ids() {
                 crate::state::ResponseVariableSource::JsonPath,
                 "$.token",
             ));
-        draft.variable_pickers.push(anomaly_rune_ui::PickerState::new());
+        draft
+            .variable_pickers
+            .push(anomaly_rune_ui::PickerState::new());
     }
 
     let cloned_request = state.clone_node(get_id).expect("clone request");

@@ -15,7 +15,7 @@ use hyper_rustls::{DefaultServerNameResolver, HttpsConnector};
 use hyper_util::client::legacy::Client as HyperClient;
 use hyper_util::client::legacy::connect::{Connected, Connection};
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncWrite, AsyncWriteExt as _, BufReader};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use tower_service::Service;
 
@@ -185,30 +185,40 @@ async fn connect_proxy_tunnel(
     stream.write_all(head.as_bytes()).await?;
     stream.flush().await?;
 
-    let mut reader = BufReader::new(&mut stream);
+    // Read byte-by-byte so no TLS handshake bytes already sent by the proxy are buffered and lost.
     let mut total = 0usize;
     let mut status = String::new();
+    let mut line = String::new();
     loop {
-        let mut line = String::new();
-        let read = tokio::time::timeout(Duration::from_secs(10), reader.read_line(&mut line))
+        let mut byte = [0u8; 1];
+        let read = tokio::time::timeout(Duration::from_secs(10), stream.read(&mut byte))
             .await
             .map_err(|_| io::Error::other("proxy CONNECT read timeout"))??;
         if read == 0 {
             return Err(io::Error::other("proxy closed the CONNECT tunnel"));
         }
-        total += read;
+        total += 1;
         if total > 16 * 1024 {
             return Err(io::Error::other("proxy CONNECT response headers too large"));
         }
-        if status.is_empty() {
-            status = line.trim().to_owned();
+        line.push(byte[0] as char);
+        if byte[0] == b'\n' {
+            let trimmed = line.trim();
+            if status.is_empty() {
+                status = trimmed.to_owned();
+                if !status.starts_with("HTTP/1.1 200")
+                    && !status.starts_with("HTTP/1.0 200")
+                    && !status.starts_with("HTTP/2 200")
+                {
+                    return Err(io::Error::other(format!("proxy CONNECT failed: {status}")));
+                }
+            }
+            let end_of_headers = trimmed.is_empty();
+            line.clear();
+            if end_of_headers {
+                break;
+            }
         }
-        if line == "\r\n" || line == "\n" {
-            break;
-        }
-    }
-    if !status.contains(" 200 ") {
-        return Err(io::Error::other(format!("proxy CONNECT failed: {status}")));
     }
     Ok(stream)
 }

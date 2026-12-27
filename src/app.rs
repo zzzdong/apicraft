@@ -55,6 +55,7 @@ const SCENES: &[Scene] = &[
                 headers: vec![],
                 duration_ms: 0,
                 test_results: vec![],
+                final_url: None,
             });
             draft.response_body = TextEdit::new(body);
         }
@@ -76,6 +77,7 @@ const SCENES: &[Scene] = &[
                 headers: vec![],
                 duration_ms: 0,
                 test_results: vec![],
+                final_url: None,
             });
             draft.response_body = TextEdit::new(body);
         }
@@ -136,6 +138,7 @@ const SCENES: &[Scene] = &[
                 headers: vec![],
                 duration_ms: 0,
                 test_results: vec![],
+                final_url: None,
             });
             draft.response_body = TextEdit::new(body);
         }

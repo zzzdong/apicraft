@@ -1,21 +1,19 @@
 //! One editable request and its independent execution state.
 
 use std::path::PathBuf;
-use std::time::SystemTime;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anomaly_rune_ui::PickerState;
 use md5::compute;
-use regex::Regex;
 use rune::{Latest, TextEdit, Tx, Waker};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
-use ::http::Uri;
-use crate::state::http::{
-    append_query, collect_headers, execute_http, run_post_response_script, run_pre_request_script,
-    set_header, substitute_variables,
+use crate::state::http::{execute_http, run_post_response_script};
+use crate::state::{
+    AppSettings, AuthSpec, KvPair, MethodChoice, RequestSpec, ResponseVariableSpec,
 };
-use crate::state::{AppSettings, MethodChoice};
+use ::http::Uri;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RequestTab {
@@ -177,6 +175,10 @@ impl KvRow {
             file_content_type: None,
         }
     }
+
+    pub fn to_pair(&self) -> KvPair {
+        KvPair::from(self)
+    }
 }
 
 pub type HeaderRow = KvRow;
@@ -197,6 +199,9 @@ pub struct ResponseView {
     pub duration_ms: u64,
     /// Test assertion results (if test script is enabled).
     pub test_results: Vec<TestResult>,
+    /// Final URL after redirects, used to scope cookies to the responding origin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_url: Option<String>,
 }
 
 /// A single entry in the request history, mirroring Postman's History tab.
@@ -208,10 +213,32 @@ pub struct RequestHistoryEntry {
     pub status_code: u16,
     pub status_reason: String,
     pub duration_ms: u64,
-    /// ISO 8601 timestamp when the request was sent.
+    /// Unix seconds timestamp when the request was sent.
     pub timestamp: String,
     pub response_body: String,
     pub response_headers: Vec<(String, String)>,
+    /// Request definition captured at send time so replay restores the request, not the response.
+    #[serde(default)]
+    pub request: Option<HistoryRequest>,
+}
+
+/// Editable request fields captured for history replay.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct HistoryRequest {
+    #[serde(default)]
+    pub method: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub headers: Vec<(String, String)>,
+    #[serde(default)]
+    pub query_params: Vec<(String, String)>,
+    #[serde(default)]
+    pub body_type: BodyType,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub params: Vec<(String, String)>,
 }
 
 impl RequestHistoryEntry {
@@ -240,6 +267,7 @@ impl RequestHistoryEntry {
             timestamp,
             response_body,
             response_headers,
+            request: None,
         }
     }
 }
@@ -273,7 +301,11 @@ pub struct ResponseVariable {
 }
 
 impl ResponseVariable {
-    pub fn new(name: impl Into<String>, source: ResponseVariableSource, expression: impl Into<String>) -> Self {
+    pub fn new(
+        name: impl Into<String>,
+        source: ResponseVariableSource,
+        expression: impl Into<String>,
+    ) -> Self {
         Self {
             name: TextEdit::new(name),
             source,
@@ -385,43 +417,15 @@ impl Default for AuthConfig {
 }
 
 impl AuthConfig {
-    /// Apply authentication to the given headers and query pairs.
-    pub fn apply_to(&self, headers: &mut Vec<(String, String)>, query: &mut Vec<(String, String)>) {
-        match self.auth_type {
-            AuthType::None => {}
-            AuthType::BasicAuth => {
-                if !self.username.text.is_empty() || !self.password.text.is_empty() {
-                    let credentials = format!("{}:{}", self.username.text, self.password.text);
-                    let encoded = crate::util::base64_encode(credentials.as_bytes());
-                    headers.push(("Authorization".to_owned(), format!("Basic {encoded}")));
-                }
-            }
-            AuthType::BearerToken => {
-                if !self.token.text.is_empty() {
-                    headers.push((
-                        "Authorization".to_owned(),
-                        format!("Bearer {}", self.token.text),
-                    ));
-                }
-            }
-            AuthType::ApiKey => {
-                if !self.api_key.text.is_empty() && !self.api_key_value.text.is_empty() {
-                    match self.api_key_location {
-                        ApiKeyLocation::Header => {
-                            headers
-                                .push((self.api_key.text.clone(), self.api_key_value.text.clone()));
-                        }
-                        ApiKeyLocation::Query => {
-                            query
-                                .push((self.api_key.text.clone(), self.api_key_value.text.clone()));
-                        }
-                    }
-                }
-            }
-            AuthType::DigestAuth => {
-                // Digest sends no header on the initial request; the Authorization header is
-                // computed and added after a 401 challenge in `send`.
-            }
+    pub fn to_spec(&self) -> AuthSpec {
+        AuthSpec {
+            auth_type: self.auth_type,
+            username: self.username.text.clone(),
+            password: self.password.text.clone(),
+            token: self.token.text.clone(),
+            api_key: self.api_key.text.clone(),
+            api_key_value: self.api_key_value.text.clone(),
+            api_key_location: self.api_key_location,
         }
     }
 }
@@ -461,49 +465,184 @@ pub struct Cookie {
     pub created_at: u64,
     pub http_only: bool,
     pub secure: bool,
+    /// True when no `Domain` attribute was set, restricting the cookie to the exact host.
+    #[serde(default)]
+    pub host_only: bool,
 }
 
 impl Cookie {
-    pub fn new(name: String, value: String, domain: String, path: String) -> Self {
-        Self {
+    /// Parses a `Set-Cookie` header value in the context of the responding URL.
+    pub fn parse(header: &str, url: &str) -> Option<Self> {
+        let (pair, attrs) = header.split_once(';').unwrap_or((header, ""));
+        let (name, value) = pair.split_once('=')?;
+        let name = name.trim().to_owned();
+        if name.is_empty() {
+            return None;
+        }
+        let uri: Uri = url.parse().ok()?;
+        let host = uri.host()?.to_ascii_lowercase();
+        let request_path = uri.path();
+        let mut domain = host.clone();
+        let mut host_only = true;
+        let mut path = default_cookie_path(request_path);
+        let mut max_age = None;
+        let mut secure = false;
+        let mut http_only = false;
+
+        for attr in attrs.split(';') {
+            let attr = attr.trim();
+            if attr.is_empty() {
+                continue;
+            }
+            let (key, val) = match attr.split_once('=') {
+                Some((k, v)) => (k.trim(), Some(v.trim())),
+                None => (attr, None),
+            };
+            match key.to_ascii_lowercase().as_str() {
+                "domain" => {
+                    if let Some(value) = val
+                        && let Some(candidate) = value.strip_prefix('.').or(Some(value))
+                        && !candidate.is_empty()
+                        && (host == candidate || host.ends_with(&format!(".{candidate}")))
+                    {
+                        domain = candidate.to_ascii_lowercase();
+                        host_only = false;
+                    }
+                }
+                "path" => {
+                    if let Some(value) = val
+                        && value.starts_with('/')
+                    {
+                        path = value.to_owned();
+                    }
+                }
+                "max-age" => {
+                    if let Some(value) = val
+                        && let Ok(seconds) = value.parse::<i64>()
+                    {
+                        max_age = Some(seconds.max(0) as u64);
+                    }
+                }
+                "expires" => {
+                    if let Some(value) = val
+                        && max_age.is_none()
+                        && let Some(expires) = parse_http_date(value)
+                    {
+                        let now = now_secs();
+                        max_age = Some(expires.saturating_sub(now));
+                    }
+                }
+                "secure" => secure = true,
+                "httponly" => http_only = true,
+                _ => {}
+            }
+        }
+
+        Some(Self {
             name,
-            value,
+            value: value.trim().to_owned(),
             domain,
             path,
-            max_age: None,
-            created_at: SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0),
-            http_only: false,
-            secure: false,
-        }
+            max_age,
+            created_at: now_secs(),
+            http_only,
+            secure,
+            host_only,
+        })
     }
 
     /// Whether the cookie is still valid (not expired).
     pub fn is_expired(&self) -> bool {
         if let Some(max_age) = self.max_age {
-            let now = SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            now >= self.created_at.saturating_add(max_age)
+            now_secs() >= self.created_at.saturating_add(max_age)
         } else {
             false
         }
     }
 
-    /// Whether the cookie matches the given domain (simple suffix match).
+    /// Whether the cookie matches the given domain (RFC 6265 §5.1.3).
     pub fn matches_domain(&self, domain: &str) -> bool {
         let d = domain.to_ascii_lowercase();
         let c = self.domain.to_ascii_lowercase();
-        d == c || d.ends_with(&format!(".{c}"))
+        if self.host_only {
+            d == c
+        } else {
+            d == c || d.ends_with(&format!(".{c}"))
+        }
     }
 
     /// Whether the cookie matches the given path.
     pub fn matches_path(&self, path: &str) -> bool {
-        self.path == "/" || path.starts_with(&self.path)
+        self.path == "/"
+            || (path.starts_with(&self.path)
+                && (self.path.ends_with('/')
+                    || path.as_bytes().get(self.path.len()) == Some(&b'/')))
     }
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Default cookie path per RFC 6265 §5.1.4: the directory of the request path.
+fn default_cookie_path(request_path: &str) -> String {
+    match request_path.rfind('/') {
+        Some(0) | None => "/".to_owned(),
+        Some(idx) => request_path[..idx].to_owned(),
+    }
+}
+
+/// Parses IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`) into Unix seconds.
+fn parse_http_date(value: &str) -> Option<u64> {
+    let parts: Vec<&str> = value.split_whitespace().collect();
+    // day-name, day, month, year, hour:min:sec, GMT
+    if parts.len() != 6 || !parts[5].eq_ignore_ascii_case("gmt") {
+        return None;
+    }
+    let day: u64 = parts[1].parse().ok()?;
+    let month = match parts[2].to_ascii_lowercase().as_str() {
+        "jan" => 1,
+        "feb" => 2,
+        "mar" => 3,
+        "apr" => 4,
+        "may" => 5,
+        "jun" => 6,
+        "jul" => 7,
+        "aug" => 8,
+        "sep" => 9,
+        "oct" => 10,
+        "nov" => 11,
+        "dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts[3].parse().ok()?;
+    let time: Vec<u64> = parts[4]
+        .split(':')
+        .map(|n| n.parse().ok())
+        .collect::<Option<_>>()?;
+    if time.len() != 3 {
+        return None;
+    }
+    let days = days_from_civil(year, month, day)?;
+    let secs = days * 86400 + (time[0] * 3600 + time[1] * 60 + time[2]) as i64;
+    u64::try_from(secs).ok()
+}
+
+/// Howard Hinnant's civil-date-to-days algorithm (days since 1970-01-01).
+fn days_from_civil(year: i64, month: u64, day: u64) -> Option<i64> {
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let y = year - (month <= 2) as i64;
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400) as u64;
+    let m = if month <= 2 { month + 9 } else { month - 3 };
+    let doy = (153 * m + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146097 + doe as i64 - 719468)
 }
 
 /// Cookie jar storing cookies per domain, shared across all requests.
@@ -514,10 +653,15 @@ pub struct CookieJar {
 
 impl CookieJar {
     /// Get all cookies that should be sent with a request to the given domain/path.
-    pub fn get_cookies(&self, domain: &str, path: &str) -> Vec<&Cookie> {
+    pub fn get_cookies(&self, domain: &str, path: &str, secure: bool) -> Vec<&Cookie> {
         self.cookies
             .iter()
-            .filter(|c| !c.is_expired() && c.matches_domain(domain) && c.matches_path(path))
+            .filter(|c| {
+                !c.is_expired()
+                    && c.matches_domain(domain)
+                    && c.matches_path(path)
+                    && (!c.secure || secure)
+            })
             .collect()
     }
 
@@ -527,18 +671,14 @@ impl CookieJar {
         self.cookies.retain(|c| {
             !(c.name == cookie.name && c.domain == cookie.domain && c.path == cookie.path)
         });
-        self.cookies.push(cookie);
-    }
-
-    /// Remove all expired cookies.
-    #[expect(dead_code)]
-    pub fn remove_expired(&mut self) {
-        self.cookies.retain(|c| !c.is_expired());
+        if !cookie.is_expired() {
+            self.cookies.push(cookie);
+        }
     }
 
     /// Build a Cookie header value for the given domain/path.
-    pub fn cookie_header(&self, domain: &str, path: &str) -> Option<String> {
-        let cookies = self.get_cookies(domain, path);
+    pub fn cookie_header(&self, domain: &str, path: &str, secure: bool) -> Option<String> {
+        let cookies = self.get_cookies(domain, path, secure);
         if cookies.is_empty() {
             return None;
         }
@@ -551,6 +691,28 @@ impl CookieJar {
         )
     }
 }
+
+pub(crate) fn ui_rows(pairs: Vec<KvPair>) -> Vec<HeaderRow> {
+    let mut rows: Vec<HeaderRow> = pairs.into_iter().map(HeaderRow::from).collect();
+    if rows.is_empty() {
+        rows.push(HeaderRow::new("", ""));
+    }
+    rows
+}
+
+/// Result of landing one completed request in [`RequestDraft::poll_latest`].
+#[derive(Clone, Debug, Default)]
+pub struct PollOutcome {
+    pub changed: bool,
+    pub history: Option<RequestHistoryEntry>,
+    /// Present only when a response newly arrived, so sessions process Set-Cookie exactly once.
+    pub response: Option<ResponseView>,
+}
+
+pub const DEFAULT_SCRIPT: &str =
+    "setHeader(\"X-Client\", \"apicraft\");\nsetQuery(\"source\", \"rune\");";
+pub const DEFAULT_TESTS: &str =
+    "pm.assert(pm_response_status_code == \"200\", \"Status code is 200\");\n";
 
 /// One editable request, held either in the sidebar tree or referenced by an open tab.
 pub struct RequestDraft {
@@ -624,14 +786,10 @@ impl RequestDraft {
             description: TextEdit::new(""),
             tags: Vec::new(),
             script_enabled: false,
-            script: TextEdit::new(
-                "setHeader(\"X-Client\", \"apicraft\");\nsetQuery(\"source\", \"rune\");",
-            ),
+            script: TextEdit::new(DEFAULT_SCRIPT),
             script_output: TextEdit::new(""),
             tests_enabled: false,
-            tests: TextEdit::new(
-                "pm.assert(pm_response_status_code == \"200\", \"Status code is 200\");\n",
-            ),
+            tests: TextEdit::new(DEFAULT_TESTS),
             response_variables: Vec::new(),
             variable_pickers: Vec::new(),
             extracted_variables: Vec::new(),
@@ -642,6 +800,91 @@ impl RequestDraft {
             latest,
             cancel: CancellationToken::new(),
         }
+    }
+
+    /// Converts the editable request into the UI-independent canonical model.
+    pub fn to_spec(&self) -> RequestSpec {
+        RequestSpec {
+            name: self.name.clone(),
+            method: self.method,
+            url: self.url.text.clone(),
+            active_tab: self.active_tab,
+            headers: self.headers.iter().map(KvRow::to_pair).collect(),
+            query_params: self.query_params.iter().map(KvRow::to_pair).collect(),
+            params: self.params.iter().map(KvRow::to_pair).collect(),
+            body_type: self.body_type,
+            body: self.body.text.clone(),
+            description: self.description.text.clone(),
+            tags: self.tags.clone(),
+            auth: self.auth.to_spec(),
+            script_enabled: self.script_enabled,
+            script: self.script.text.clone(),
+            tests_enabled: self.tests_enabled,
+            tests: self.tests.text.clone(),
+            response_variables: self
+                .response_variables
+                .iter()
+                .map(|v| ResponseVariableSpec {
+                    name: v.name.text.clone(),
+                    source: v.source,
+                    expression: v.expression.text.clone(),
+                })
+                .collect(),
+        }
+    }
+
+    /// Loads a canonical spec into the editable widgets and resets transient execution state.
+    pub fn apply_spec(&mut self, spec: RequestSpec, waker: Option<Waker>) {
+        self.name = spec.name;
+        self.method = spec.method;
+        self.url = TextEdit::new(spec.url);
+        self.active_tab = spec.active_tab;
+        self.headers = ui_rows(spec.headers);
+        self.query_params = ui_rows(spec.query_params);
+        self.params = ui_rows(spec.params);
+        self.body_type = spec.body_type;
+        self.body = TextEdit::new(spec.body);
+        self.description = TextEdit::new(spec.description);
+        self.tags = spec.tags;
+        self.auth = AuthConfig {
+            auth_type: spec.auth.auth_type,
+            username: TextEdit::new(spec.auth.username),
+            password: TextEdit::new(spec.auth.password),
+            token: TextEdit::new(spec.auth.token),
+            api_key: TextEdit::new(spec.auth.api_key),
+            api_key_value: TextEdit::new(spec.auth.api_key_value),
+            api_key_location: spec.auth.api_key_location,
+        };
+        self.script_enabled = spec.script_enabled;
+        self.script = TextEdit::new(spec.script);
+        self.tests_enabled = spec.tests_enabled;
+        self.tests = TextEdit::new(spec.tests);
+        self.response_variables = spec
+            .response_variables
+            .into_iter()
+            .map(|v| ResponseVariable::new(v.name, v.source, v.expression))
+            .collect();
+        self.variable_pickers = (0..self.response_variables.len())
+            .map(|_| PickerState::new())
+            .collect();
+        self.extracted_variables.clear();
+        self.response = None;
+        self.response_body = TextEdit::new("");
+        self.error = None;
+        self.in_flight = false;
+        self.cancel.cancel();
+        self.cancel = CancellationToken::new();
+        self.latest = match waker {
+            Some(waker) => Latest::new(waker),
+            None => Latest::default(),
+        };
+    }
+
+    /// Creates an independent copy with fresh runtime state and the given waker.
+    pub fn cloned_with_waker(&self, waker: Option<Waker>) -> Self {
+        let mut copy = Self::new(self.name.clone(), waker.clone());
+        copy.apply_spec(self.to_spec(), waker);
+        copy
     }
 
     pub fn add_header(&mut self) {
@@ -707,198 +950,59 @@ impl RequestDraft {
         self.cancel = CancellationToken::new();
         let cancel = self.cancel.clone();
 
-        let url = self.url.text.trim();
-        if url.is_empty() {
-            self.response = None;
-            self.response_body = TextEdit::new("");
-            self.script_output = TextEdit::new("");
-            self.error = Some("Enter a URL before sending the request.".to_owned());
-            self.in_flight = false;
-            tx.instant();
-            return;
-        }
-        let method = self.method.http();
-
         // Combine environment variables with variables extracted from previous responses so
         // that {{token}} etc. from a prior request can be reused in this one.
         let mut all_vars: Vec<(String, String)> = env_vars.to_vec();
-        all_vars.extend(self.extracted_variables.clone());
+        all_vars.extend(self.extracted_variables.iter().cloned());
 
-        let mut headers = collect_headers(&self.headers);
-        if let Some(cookie_header) = cookie_header {
-            if let Some((_, existing)) = headers
-                .iter_mut()
-                .find(|(name, _)| name.eq_ignore_ascii_case("cookie"))
-            {
-                if !existing.is_empty() {
-                    existing.push_str("; ");
-                }
-                existing.push_str(&cookie_header);
-            } else {
-                headers.push(("Cookie".to_owned(), cookie_header));
-            }
-        }
-        let mut query = Vec::<(String, String)>::new();
-        self.script_output = TextEdit::new("");
-
-        if self.script_enabled && !self.script.text.trim().is_empty() {
-            match run_pre_request_script(&self.script.text, &all_vars) {
-                Ok(effects) => {
-                    self.script_output = TextEdit::new(effects.summary());
-                    for (name, value) in &effects.headers {
-                        set_header(&mut headers, name.clone(), value.clone());
-                    }
-                    query.extend(effects.query.iter().cloned());
-                }
-                Err(message) => {
-                    self.script_output = TextEdit::new(format!("error: {message}"));
-                    self.response = None;
-                    self.response_body = TextEdit::new("");
-                    self.error = Some(format!("Pre-request script failed: {message}"));
-                    self.in_flight = false;
-                    tx.instant();
-                    return;
-                }
-            }
-        }
-
-        // Append URL query parameters from the Params tab.
-        for param in &self.query_params {
-            let name = param.name.text.trim();
-            if name.is_empty() {
-                continue;
-            }
-            let value = param.value.text.trim();
-            query.push((name.to_owned(), value.to_owned()));
-        }
-
-        for (_, value) in &mut headers {
-            *value = substitute_variables(value, &all_vars);
-        }
-        for (_, value) in &mut query {
-            *value = substitute_variables(value, &all_vars);
-        }
-        let url = substitute_variables(url, &all_vars);
-
-        // Apply authentication (supports variable substitution in auth fields).
-        let mut auth = self.auth.clone();
-        auth.username =
-            TextEdit::new(substitute_variables(&auth.username.text, &all_vars));
-        auth.password =
-            TextEdit::new(substitute_variables(&auth.password.text, &all_vars));
-        auth.token =
-            TextEdit::new(substitute_variables(&auth.token.text, &all_vars));
-        auth.api_key =
-            TextEdit::new(substitute_variables(&auth.api_key.text, &all_vars));
-        auth.api_key_value = TextEdit::new(
-            substitute_variables(&auth.api_key_value.text, &all_vars),
-        );
-        auth.apply_to(&mut headers, &mut query);
-
-        let url = append_query(&url, &query);
-
-        // Determine whether a body is sent, honouring both the HTTP method and the body type.
-        let body_sends = match self.body_type {
-            BodyType::None => self.method.sends_body(),
-            _ => self.body_type.sends_body(),
-        };
-        let mut body = if body_sends {
-            substitute_variables(&self.body.text, &all_vars)
-        } else {
-            String::new()
-        };
-
-        // Pre-compute the multipart boundary once so the body and the Content-Type header match.
-        let multipart_boundary = if body_sends && matches!(self.body_type, BodyType::MultipartForm)
+        let (compiled, effects) = match self
+            .to_spec()
+            .compile_with_effects(&all_vars, cookie_header.as_deref())
         {
-            Some(format!(
-                "----APICraftFormBoundary{:x}",
-                SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0)
-            ))
-        } else {
-            None
-        };
-
-        // Encode body according to the selected body type.
-        if body_sends {
-            match self.body_type {
-                BodyType::UrlEncoded => {
-                    let encoded: Vec<String> = self
-                        .params
-                        .iter()
-                        .filter(|p| !p.name.text.trim().is_empty())
-                        .map(|p| {
-                            let name = substitute_variables(&p.name.text, &all_vars);
-                            let value = substitute_variables(&p.value.text, &all_vars);
-                            format!(
-                                "{}={}",
-                                crate::state::http::encode_query_component(&name),
-                                crate::state::http::encode_query_component(&value)
-                            )
-                        })
-                        .collect();
-                    body = encoded.join("&");
-                }
-                BodyType::MultipartForm => {
-                    let boundary = multipart_boundary.as_ref().expect("multipart boundary set");
-                    let mut form_params = self.params.clone();
-                    for param in &mut form_params {
-                        param.name =
-                            TextEdit::new(substitute_variables(&param.name.text, &all_vars));
-                        param.value =
-                            TextEdit::new(substitute_variables(&param.value.text, &all_vars));
+            Ok(result) => result,
+            Err(err) => {
+                let message = err.message().to_owned();
+                self.script_output = match err {
+                    crate::state::spec::CompileError::Script(_) => {
+                        TextEdit::new(format!("error: {message}"))
                     }
-                    body = encode_multipart_form(&form_params, boundary);
-                }
-                BodyType::Json | BodyType::RawText | BodyType::None => {}
+                    crate::state::spec::CompileError::Request(_) => TextEdit::new(""),
+                };
+                self.response = None;
+                self.response_body = TextEdit::new("");
+                self.error = Some(match err {
+                    crate::state::spec::CompileError::Script(_) => {
+                        format!("Pre-request script failed: {message}")
+                    }
+                    crate::state::spec::CompileError::Request(_) => message,
+                });
+                self.in_flight = false;
+                tx.instant();
+                return;
             }
-        }
+        };
+        self.script_output = TextEdit::new(
+            effects
+                .as_ref()
+                .map(crate::state::ScriptEffects::summary)
+                .unwrap_or_default(),
+        );
 
-        // Set default content-type when not explicitly provided by the user.
-        if body_sends {
-            let has_content_type = headers
-                .iter()
-                .any(|(name, _)| name.eq_ignore_ascii_case("content-type"));
-            if !has_content_type {
-                if let Some(ct) = self.body_type.content_type() {
-                    let ct = if self.body_type == BodyType::MultipartForm {
-                        format!("{ct}; boundary={}", multipart_boundary.as_ref().expect("boundary set"))
-                    } else {
-                        ct.to_owned()
-                    };
-                    headers.push(("Content-Type".to_owned(), ct));
-                } else if self.method.sends_body() {
-                    headers.push((
-                        "Content-Type".to_owned(),
-                        "text/plain; charset=utf-8".to_owned(),
-                    ));
-                }
-            }
-        }
+        // Capture auth details before moving into the `Latest` closure (Digest needs them on a
+        // possible 401 retry, but `apply_to` intentionally adds no header for the initial request).
+        let auth_type = self.auth.auth_type;
+        let username =
+            crate::state::http::substitute_variables(&self.auth.username.text, &all_vars);
+        let password =
+            crate::state::http::substitute_variables(&self.auth.password.text, &all_vars);
 
         self.in_flight = true;
         self.error = None;
         self.response = None;
         self.response_body = TextEdit::new("");
 
-        // Capture auth details before moving into the `Latest` closure (Digest needs them on a
-        // possible 401 retry, but `apply_to` intentionally adds no header for the initial request).
-        let auth_type = self.auth.auth_type;
-        let username = self.auth.username.text.clone();
-        let password = self.auth.password.text.clone();
-
         self.latest.request((), move |()| {
-            let mut result = execute_http(
-                method.clone(),
-                url.clone(),
-                headers.clone(),
-                body.clone(),
-                settings.clone(),
-                cancel.clone(),
-            );
+            let mut result = execute_http(compiled.clone(), settings.clone(), cancel.clone());
             // HTTP Digest (RFC 7616): the initial request carries no Authorization header. If the
             // server challenges with 401 + WWW-Authenticate: Digest, compute the response and
             // resend exactly once with the Authorization header.
@@ -909,39 +1013,57 @@ impl RequestDraft {
                 && !password.is_empty()
                 && let Some(digest_header) = build_digest_authorization(
                     &response.headers,
-                    &method,
-                    &url,
+                    &compiled.method,
+                    &compiled.url,
                     &username,
                     &password,
                 )
             {
-                let mut headers_with_digest = headers.clone();
-                headers_with_digest.push(("Authorization".to_owned(), digest_header));
-                result = execute_http(
-                    method,
-                    url,
-                    headers_with_digest,
-                    body,
-                    settings,
-                    cancel,
+                let mut retry = compiled.clone();
+                crate::state::http::set_header(
+                    &mut retry.headers,
+                    "Authorization".to_owned(),
+                    digest_header,
                 );
+                result = execute_http(retry, settings, cancel);
             }
             result
         });
         tx.instant();
     }
 
-    /// Land a completed request. Returns true when state changed, plus an optional history entry.
-    pub fn poll_latest(
-        &mut self,
-        next_history_id: u64,
-        tx: &mut Tx,
-    ) -> (bool, Option<RequestHistoryEntry>) {
+    /// Land a completed request, returning the history entry and response for session handling.
+    pub fn poll_latest(&mut self, next_history_id: u64, tx: &mut Tx) -> PollOutcome {
         let Some(result) = self.latest.take() else {
-            return (false, None);
+            return PollOutcome::default();
         };
+        tx.instant();
         self.in_flight = false;
-        let mut history_entry = None;
+        let spec = self.to_spec();
+        let request_snapshot = HistoryRequest {
+            method: spec.method.label().to_owned(),
+            url: spec.url.clone(),
+            headers: spec
+                .headers
+                .iter()
+                .filter(|p| p.is_named())
+                .map(|p| (p.name.clone(), p.value.clone()))
+                .collect(),
+            query_params: spec
+                .query_params
+                .iter()
+                .filter(|p| p.is_named())
+                .map(|p| (p.name.clone(), p.value.clone()))
+                .collect(),
+            body_type: spec.body_type,
+            body: spec.body.clone(),
+            params: spec
+                .params
+                .iter()
+                .filter(|p| p.is_named())
+                .map(|p| (p.name.clone(), p.value.clone()))
+                .collect(),
+        };
         match result {
             Ok(response) => {
                 if let Some(old) = &self.response
@@ -978,7 +1100,7 @@ impl RequestDraft {
                     }
                 }
 
-                history_entry = Some(RequestHistoryEntry::new(
+                let mut entry = RequestHistoryEntry::new(
                     next_history_id,
                     self.method.label().to_owned(),
                     self.url.text.clone(),
@@ -987,13 +1109,19 @@ impl RequestDraft {
                     response.duration_ms,
                     response.body.clone(),
                     response.headers.clone(),
-                ));
+                );
+                entry.request = Some(request_snapshot);
+                PollOutcome {
+                    changed: true,
+                    history: Some(entry),
+                    response: Some(response),
+                }
             }
             Err(message) => {
                 self.response = None;
                 self.response_body = TextEdit::new("");
                 self.error = Some(message.clone());
-                history_entry = Some(RequestHistoryEntry::new(
+                let mut entry = RequestHistoryEntry::new(
                     next_history_id,
                     self.method.label().to_owned(),
                     self.url.text.clone(),
@@ -1002,11 +1130,15 @@ impl RequestDraft {
                     0,
                     String::new(),
                     Vec::new(),
-                ));
+                );
+                entry.request = Some(request_snapshot);
+                PollOutcome {
+                    changed: true,
+                    history: Some(entry),
+                    response: None,
+                }
             }
         }
-        tx.instant();
-        (true, history_entry)
     }
 }
 
@@ -1014,7 +1146,7 @@ impl RequestDraft {
 ///
 /// Supports `qop=auth` (and falls back to a simple MD5 response when `qop` is absent).
 /// Only the `MD5` algorithm is implemented; that is the algorithm most servers advertise.
-fn build_digest_authorization(
+pub(crate) fn build_digest_authorization(
     response_headers: &[(String, String)],
     method: &http::Method,
     url: &str,
@@ -1026,7 +1158,10 @@ fn build_digest_authorization(
         .find(|(name, _)| name.eq_ignore_ascii_case("www-authenticate"))?
         .1
         .trim();
-    let rest = challenge.strip_prefix("Digest ")?;
+    let (scheme, rest) = challenge.split_once(char::is_whitespace)?;
+    if !scheme.eq_ignore_ascii_case("Digest") {
+        return None;
+    }
 
     let mut realm = String::new();
     let mut nonce = String::new();
@@ -1037,10 +1172,17 @@ fn build_digest_authorization(
         if let Some((key, value)) = part.split_once('=') {
             let key = key.trim();
             let value = value.trim().trim_matches('"');
-            match key {
+            match key.to_ascii_lowercase().as_str() {
                 "realm" => realm = value.to_owned(),
                 "nonce" => nonce = value.to_owned(),
-                "qop" => qop = value.to_owned(),
+                "qop" => {
+                    qop = value
+                        .split(',')
+                        .map(str::trim)
+                        .find(|token| token.eq_ignore_ascii_case("auth"))
+                        .unwrap_or("")
+                        .to_owned();
+                }
                 "opaque" => opaque = value.to_owned(),
                 _ => {}
             }
@@ -1059,37 +1201,41 @@ fn build_digest_authorization(
     let ha1 = md5_hex(format!("{username}:{realm}:{password}"));
     let ha2 = md5_hex(format!("{}:{}", method.as_str(), digest_uri));
 
-    let nc = "00000001";
-    let cnonce = format!(
-        "{:x}",
-        SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    );
+    let mut parts: Vec<String> = vec![
+        format!("username=\"{}\"", escape_quotes(username)),
+        format!("realm=\"{}\"", escape_quotes(&realm)),
+        format!("nonce=\"{}\"", escape_quotes(&nonce)),
+        format!("uri=\"{}\"", escape_quotes(&digest_uri)),
+    ];
 
-    let response_hash = if qop.eq_ignore_ascii_case("auth") {
+    let response_hash = if !qop.is_empty() {
+        let nc = "00000001";
+        let cnonce = format!(
+            "{:x}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        parts.push(format!("qop=\"{qop}\""));
+        parts.push(format!("nc={nc}"));
+        parts.push(format!("cnonce=\"{cnonce}\""));
         md5_hex(format!("{ha1}:{nonce}:{nc}:{cnonce}:{qop}:{ha2}"))
     } else {
-        md5_hex(format!("{ha1}:{nonce}:{nc}:{cnonce}:::{ha2}"))
+        // RFC 2617 §3.2.2.1: without qop, response = MD5(HA1:nonce:HA2).
+        md5_hex(format!("{ha1}:{nonce}:{ha2}"))
     };
 
-    let mut parts: Vec<String> = Vec::new();
-    parts.push(format!("username=\"{username}\""));
-    parts.push(format!("realm=\"{realm}\""));
-    parts.push(format!("nonce=\"{nonce}\""));
-    parts.push(format!("uri=\"{digest_uri}\""));
-    if !qop.is_empty() {
-        parts.push(format!("qop=\"{qop}\""));
-    }
-    parts.push(format!("nc={nc}"));
-    parts.push(format!("cnonce=\"{cnonce}\""));
     parts.push(format!("response=\"{response_hash}\""));
     if !opaque.is_empty() {
-        parts.push(format!("opaque=\"{opaque}\""));
+        parts.push(format!("opaque=\"{}\"", escape_quotes(&opaque)));
     }
 
     Some(format!("Digest {}", parts.join(", ")))
+}
+
+fn escape_quotes(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 fn md5_hex(input: String) -> String {
@@ -1097,115 +1243,17 @@ fn md5_hex(input: String) -> String {
     format!("{:x}", digest)
 }
 
-/// Encode multipart/form-data body from `KvRow` parameters.
-///
-/// File parameters (`is_file`) read their contents from `file_path` and include a `filename`
-/// parameter in the `Content-Disposition` header. Text parameters are sent verbatim.
-pub fn encode_multipart_form(params: &[KvRow], boundary: &str) -> String {
-    let mut parts: Vec<u8> = Vec::new();
-    let mut has_parts = false;
-    for param in params {
-        let name = param.name.text.trim();
-        if name.is_empty() {
-            continue;
-        }
-        has_parts = true;
-        parts.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
-        parts.extend_from_slice(
-            format!(
-                "Content-Disposition: form-data; name=\"{}\"",
-                name
-            )
-            .as_bytes(),
-        );
-        if param.is_file {
-            if let Some(path) = &param.file_path {
-                let file_name: String = param
-                    .file_name
-                    .as_deref()
-                    .map(|s| s.to_owned())
-                    .unwrap_or_else(|| {
-                        path.file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .into_owned()
-                    });
-                parts.extend_from_slice(
-                    format!("; filename=\"{}\"", file_name).as_bytes(),
-                );
-                if let Some(ct) = &param.file_content_type {
-                    parts.extend_from_slice(
-                        format!("\r\nContent-Type: {ct}").as_bytes(),
-                    );
-                }
-                parts.extend_from_slice(b"\r\n\r\n");
-                match std::fs::read(path) {
-                    Ok(data) => {
-                        parts.extend_from_slice(&data);
-                        parts.extend_from_slice(b"\r\n");
-                    }
-                    Err(err) => {
-                        parts.extend_from_slice(
-                            format!(
-                                "# ERROR reading file '{}': {}\r\n",
-                                path.display(),
-                                err
-                            )
-                            .as_bytes(),
-                        );
-                    }
-                }
-            } else {
-                // File flag set but no path: send empty part.
-                parts.extend_from_slice(b"\r\n\r\n\r\n");
-            }
-        } else {
-            parts.extend_from_slice(b"\r\n\r\n");
-            parts.extend_from_slice(param.value.text.as_bytes());
-            parts.extend_from_slice(b"\r\n");
-        }
-    }
-    if has_parts {
-        parts.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
-    }
-    String::from_utf8_lossy(&parts).into_owned()
-}
-
-/// Extract a variable value from a response according to a `ResponseVariable` rule.
-///
-/// Supported sources:
-/// - `JsonPath`: simple `$.a.b` dot-path into a JSON body.
-/// - `Regex`: first capture group of a regex applied to the body.
-/// - `Header`: value of the named response header (case-insensitive).
+/// Extracts a variable value from a response according to a `ResponseVariable` rule.
 pub fn extract_response_variable(
     response: &ResponseView,
     var: &ResponseVariable,
 ) -> Option<String> {
-    match var.source {
-        ResponseVariableSource::Header => response
-            .headers
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(&var.expression.text))
-            .map(|(_, value)| value.clone()),
-        ResponseVariableSource::Regex => {
-            let re = regex::Regex::new(&var.expression.text).ok()?;
-            re.captures(&response.body)
-                .and_then(|caps| caps.get(1).map(|m| m.as_str().to_owned()))
-        }
-        ResponseVariableSource::JsonPath => {
-            let path = var.expression.text.strip_prefix('$')?;
-            let path = path.trim_start_matches('.');
-            if path.is_empty() {
-                return None;
-            }
-            let value: serde_json::Value = serde_json::from_str(&response.body).ok()?;
-            let mut current = &value;
-            for segment in path.split('.') {
-                current = current.get(segment)?;
-            }
-            current.as_str().map(|s| s.to_owned())
-        }
+    ResponseVariableSpec {
+        name: var.name.text.clone(),
+        source: var.source,
+        expression: var.expression.text.clone(),
     }
+    .extract(response)
 }
 
 #[cfg(test)]
@@ -1223,8 +1271,13 @@ mod tests {
             headers: vec![("x-auth-token".to_owned(), "abc123".to_owned())],
             duration_ms: 0,
             test_results: vec![],
+            final_url: None,
         };
-        let var = ResponseVariable::new("token".to_owned(), ResponseVariableSource::Header, "x-auth-token".to_owned());
+        let var = ResponseVariable::new(
+            "token".to_owned(),
+            ResponseVariableSource::Header,
+            "x-auth-token".to_owned(),
+        );
         assert_eq!(
             extract_response_variable(&response, &var),
             Some("abc123".to_owned())
@@ -1242,8 +1295,13 @@ mod tests {
             headers: vec![],
             duration_ms: 0,
             test_results: vec![],
+            final_url: None,
         };
-        let var = ResponseVariable::new("token".to_owned(), ResponseVariableSource::Regex, r"token=(\w+)".to_owned());
+        let var = ResponseVariable::new(
+            "token".to_owned(),
+            ResponseVariableSource::Regex,
+            r"token=(\w+)".to_owned(),
+        );
         assert_eq!(
             extract_response_variable(&response, &var),
             Some("abc123xyz".to_owned())
@@ -1261,14 +1319,23 @@ mod tests {
             headers: vec![],
             duration_ms: 0,
             test_results: vec![],
+            final_url: None,
         };
-        let var = ResponseVariable::new("token".to_owned(), ResponseVariableSource::JsonPath, "$.access_token".to_owned());
+        let var = ResponseVariable::new(
+            "token".to_owned(),
+            ResponseVariableSource::JsonPath,
+            "$.access_token".to_owned(),
+        );
         assert_eq!(
             extract_response_variable(&response, &var),
             Some("abc123".to_owned())
         );
 
-        let var2 = ResponseVariable::new("user_name".to_owned(), ResponseVariableSource::JsonPath, "$.user.name".to_owned());
+        let var2 = ResponseVariable::new(
+            "user_name".to_owned(),
+            ResponseVariableSource::JsonPath,
+            "$.user.name".to_owned(),
+        );
         assert_eq!(
             extract_response_variable(&response, &var2),
             Some("john".to_owned())
@@ -1286,85 +1353,20 @@ mod tests {
             headers: vec![],
             duration_ms: 0,
             test_results: vec![],
+            final_url: None,
         };
-        let var = ResponseVariable::new("token".to_owned(), ResponseVariableSource::Header, "x-missing".to_owned());
+        let var = ResponseVariable::new(
+            "token".to_owned(),
+            ResponseVariableSource::Header,
+            "x-missing".to_owned(),
+        );
         assert_eq!(extract_response_variable(&response, &var), None);
 
-        let var2 = ResponseVariable::new("token".to_owned(), ResponseVariableSource::Regex, r"token=(\w+)".to_owned());
+        let var2 = ResponseVariable::new(
+            "token".to_owned(),
+            ResponseVariableSource::Regex,
+            r"token=(\w+)".to_owned(),
+        );
         assert_eq!(extract_response_variable(&response, &var2), None);
-    }
-
-    #[test]
-    fn encode_multipart_form_sends_text_and_file_parts() {
-        use std::path::PathBuf;
-        use std::fs::File;
-        use std::io::Write as _;
-
-        let dir = std::env::temp_dir().join(format!("apicraft-mp-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let file_path = dir.join("upload.txt");
-        File::create(&file_path)
-            .unwrap()
-            .write_all(b"file contents here")
-            .unwrap();
-
-        let params = vec![
-            KvRow {
-                name: TextEdit::new("username"),
-                value: TextEdit::new("alice"),
-                is_file: false,
-                file_path: None,
-                file_name: None,
-                file_content_type: None,
-            },
-            KvRow {
-                name: TextEdit::new("avatar"),
-                value: TextEdit::new(""),
-                is_file: true,
-                file_path: Some(file_path.clone()),
-                file_name: Some("my-avatar.txt".to_owned()),
-                file_content_type: Some("text/plain".to_owned()),
-            },
-        ];
-
-        let boundary = "----APICraftFormBoundary0000";
-        let body = encode_multipart_form(&params, boundary);
-
-        assert!(body.contains("Content-Disposition: form-data; name=\"username\""));
-        assert!(body.contains("\r\n\r\nalice\r\n"));
-        assert!(body.contains("Content-Disposition: form-data; name=\"avatar\""));
-        assert!(body.contains("filename=\"my-avatar.txt\""));
-        assert!(body.contains("Content-Type: text/plain"));
-        assert!(body.contains("file contents here"));
-        assert!(body.ends_with(format!("--{boundary}--\r\n").as_str()));
-
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn encode_multipart_form_skips_empty_names() {
-        let params = vec![
-            KvRow {
-                name: TextEdit::new(""),
-                value: TextEdit::new("ignored"),
-                is_file: false,
-                file_path: None,
-                file_name: None,
-                file_content_type: None,
-            },
-            KvRow {
-                name: TextEdit::new("real"),
-                value: TextEdit::new("value"),
-                is_file: false,
-                file_path: None,
-                file_name: None,
-                file_content_type: None,
-            },
-        ];
-
-        let body = encode_multipart_form(&params, "boundary");
-        assert!(!body.contains("ignored"));
-        assert!(body.contains("name=\"real\""));
-        assert!(body.contains("value"));
     }
 }
