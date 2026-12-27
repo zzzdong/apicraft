@@ -587,3 +587,35 @@ fn in_memory_response_offers_save_action() {
     rt.frame(0.0);
     assert!(rt.find("save-response").is_some());
 }
+
+#[test]
+fn xml_and_javascript_bodies_send_matching_content_types() {
+    let server = TestServer::start(2);
+    let mut rt = runtime();
+    for (body_type, body) in [
+        (BodyType::Xml, "<root><a>1</a></root>"),
+        (BodyType::JavaScript, "console.log(1);"),
+    ] {
+        rt.update(|s, _| {
+            let draft = s.active_draft_mut().unwrap();
+            draft.method = crate::state::MethodChoice::Post;
+            draft.url = TextEdit::new(server.url("/raw"));
+            draft.headers = vec![];
+            draft.body_type = body_type;
+            draft.body = TextEdit::new(body);
+        });
+        rt.click("send");
+        wait_for_reply(&mut rt);
+    }
+    let captured = server.join();
+    assert_eq!(
+        header(&captured[0].headers, "content-type").as_deref(),
+        Some("application/xml")
+    );
+    assert_eq!(captured[0].body, "<root><a>1</a></root>");
+    assert_eq!(
+        header(&captured[1].headers, "content-type").as_deref(),
+        Some("application/javascript")
+    );
+    assert_eq!(captured[1].body, "console.log(1);");
+}

@@ -5,7 +5,7 @@ A modern HTTP client for API testing and debugging, built on **Rune**, **anomaly
 ## Features
 
 - **HTTP requests**: GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS, TRACE, CONNECT via hyper
-- **Body types**: none, `application/x-www-form-urlencoded`, `multipart/form-data`, `application/json`, plain text
+- **Body types**: none, `application/x-www-form-urlencoded`, `multipart/form-data`, `application/json`, `application/xml`, `text/html`, `application/javascript`, plain text
 - **Params tab**: URL query parameters appended to the request, plus one-click import of inline `?query` parameters from the URL
 - **Pre-request scripts**: Sandboxed rune-psychoscript VM with `setHeader`, `setQuery`, `getEnv` (250 ms CPU / 64 MiB memory limits)
 - **Environment variables**: `{{name}}` substitution in URL, headers and body, plus dynamic variables `{{$timestamp}}`, `{{$isoTimestamp}}`, `{{$guid}}`, `{{$randomInt}}`
@@ -13,10 +13,10 @@ A modern HTTP client for API testing and debugging, built on **Rune**, **anomaly
 - **TLS**: Native root certificates via rustls, with optional opt-in SSL error ignoring and mTLS client certificates
 - **Timeouts & limits**: Connect timeout, request timeout, in-memory body limit, max response size cap; large bodies stream to disk; cancel in-flight requests
 - **cURL**: Import from cURL commands and export requests as cURL
-- **Collections & runner**: Import OpenAPI 3.x / Swagger 2.0 (JSON/YAML) and Postman Collection v2.1; export workspaces as Postman Collection v2.1; run a folder as a collection runner with shared variables/cookies and test results
+- **Collections & runner**: Import OpenAPI 3.x / Swagger 2.0 (JSON/YAML, `$ref`/schema examples, security schemes, servers → `base_url` environment, tag folders) and Postman Collection v2.1; export workspaces as Postman Collection v2.1; run a folder as a collection runner with shared variables/cookies, test results and cancellation
 - **Code generation**: cURL, Python (requests), Node.js (fetch), Go (net/http), PowerShell, Java (HttpClient), C# (HttpClient), Rust (reqwest) in a copyable dialog
 - **Cookies**: Persistent cookie jar with a manager dialog to inspect and delete cookies
-- **Workspaces**: Multiple workspaces with request folders, collection search, environment editing, history, import/export JSON
+- **Workspaces**: Multiple workspaces with request folders, collection search, request description/tags, environment editing, searchable/deletable history, import/export JSON
 - **Auto-save**: State, cookies and history are automatically persisted to disk
 - **Request tabs**: Multiple concurrent requests, each with independent in-flight state; keyboard shortcuts (Ctrl/Cmd+Enter send, Ctrl/Cmd+N new request, Ctrl/Cmd+W close tab)
 

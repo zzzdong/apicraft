@@ -282,4 +282,31 @@ mod tests {
             assert!(!target.label().is_empty());
         }
     }
+
+    #[test]
+    fn raw_xml_and_javascript_bodies_appear_in_every_target() {
+        for (body_type, content_type, payload) in [
+            (BodyType::Xml, "application/xml", "<root><a>1</a></root>"),
+            (
+                BodyType::JavaScript,
+                "application/javascript",
+                "console.log(1);",
+            ),
+        ] {
+            let mut draft = RequestDraft::new("raw", None);
+            draft.method = MethodChoice::Post;
+            draft.url = TextEdit::new("https://api.example.com/raw");
+            draft.body_type = body_type;
+            draft.body = TextEdit::new(payload);
+            let spec = draft.to_spec();
+            assert_eq!(spec.body_type.content_type(), Some(content_type));
+            for target in CodeGenTarget::ALL {
+                let code = generate_for(&spec, &[], target);
+                assert!(
+                    code.contains(payload),
+                    "missing {body_type:?} body in {target:?}:\n{code}"
+                );
+            }
+        }
+    }
 }

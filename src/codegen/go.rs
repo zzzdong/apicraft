@@ -20,7 +20,13 @@ pub(super) fn generate_go(spec: &RequestSpec, vars: &[(String, String)]) -> Stri
     let mut imports = vec!["\"fmt\"", "\"io\"", "\"net/http\""];
     if matches!(
         spec.body_type,
-        BodyType::Json | BodyType::RawText | BodyType::None | BodyType::UrlEncoded
+        BodyType::Json
+            | BodyType::Xml
+            | BodyType::Html
+            | BodyType::JavaScript
+            | BodyType::RawText
+            | BodyType::None
+            | BodyType::UrlEncoded
     ) {
         imports.push("\"strings\"");
     }
@@ -62,7 +68,12 @@ pub(super) fn generate_go(spec: &RequestSpec, vars: &[(String, String)]) -> Stri
     let mut resp_var = "body";
     if spec.body_sends() {
         match spec.body_type {
-            BodyType::Json | BodyType::RawText | BodyType::None => {
+            BodyType::Json
+            | BodyType::Xml
+            | BodyType::Html
+            | BodyType::JavaScript
+            | BodyType::RawText
+            | BodyType::None => {
                 let body = go_escape(&substitute_variables(&spec.body, vars));
                 lines.push(format!("    body := strings.NewReader(\"{body}\")"));
                 lines.push("    req.Body = io.NopCloser(body)".to_owned());

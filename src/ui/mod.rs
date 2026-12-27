@@ -101,10 +101,54 @@ pub(crate) fn history_list(
     if s.history.is_empty() {
         return history_empty_state(p, fixed_height.is_none());
     }
-    let entries: Vec<El> = s
+    let query = s.history_search.text.trim().to_ascii_lowercase();
+    let matching: Vec<&crate::state::draft::RequestHistoryEntry> = s
         .history
         .iter()
         .rev() // newest first
+        .filter(|entry| {
+            query.is_empty()
+                || format!(
+                    "{} {} {} {}",
+                    entry.method, entry.url, entry.status_code, entry.status_reason
+                )
+                .to_ascii_lowercase()
+                .contains(&query)
+        })
+        .collect();
+    if matching.is_empty() {
+        let empty = col()
+            .key("history-no-match")
+            .w_full()
+            .items_center()
+            .justify_center()
+            .gap(8.0)
+            .px(24.0)
+            .py(32.0)
+            .child(
+                text("No matching history")
+                    .key("history-no-match-text")
+                    .font(p.row_title())
+                    .color(p.muted()),
+            )
+            .child(
+                text("Try a different method, status or URL filter.")
+                    .key("history-no-match-desc")
+                    .font(p.description())
+                    .color(p.faint()),
+            );
+        return if let Some(height) = fixed_height {
+            col()
+                .key("history-no-match-wrap")
+                .w_full()
+                .h(height)
+                .child(empty)
+        } else {
+            empty.grow(1.0).min_h(0.0)
+        };
+    }
+    let entries: Vec<El> = matching
+        .iter()
         .enumerate()
         .map(|(index, entry)| {
             let tone = status_tone(entry.status_code);
@@ -131,6 +175,8 @@ pub(crate) fn history_list(
                 row()
                     .key("history-row-main")
                     .w_full()
+                    .grow(1.0)
+                    .min_w(0.0)
                     .gap(8.0)
                     .center_y()
                     .child(method_view)
@@ -154,6 +200,8 @@ pub(crate) fn history_list(
                 row()
                     .key("history-row-main")
                     .w_full()
+                    .grow(1.0)
+                    .min_w(0.0)
                     .px(10.0)
                     .py(6.0)
                     .gap(8.0)
@@ -185,12 +233,30 @@ pub(crate) fn history_list(
                             ),
                     )
             };
-            main.key(format!("history-row-{index}")).on_press(
+            let clickable = main.key(format!("history-row-main-{index}")).on_press(
                 move |s: &mut PostmanState, tx: &mut Tx| {
                     s.replay_history_entry(id);
                     tx.instant();
                 },
+            );
+            let delete = icon_btn(
+                &rune_theme_opencode::icons::TRASH,
+                "Delete history entry",
+                rune_kit::IconButtonVariant::GhostDanger,
             )
+            .on_press(move |s: &mut PostmanState, tx: &mut Tx| {
+                s.delete_history_entry(id);
+                tx.instant();
+            })
+            .build(p.k)
+            .key(format!("history-delete-{index}"));
+            row()
+                .key(format!("history-row-{index}"))
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(clickable)
+                .child(delete)
         })
         .collect();
 

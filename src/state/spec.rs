@@ -501,7 +501,12 @@ impl RequestSpec {
                     body =
                         encode_multipart_form(&params, boundary).map_err(CompileError::Request)?;
                 }
-                BodyType::Json | BodyType::RawText | BodyType::None => {}
+                BodyType::Json
+                | BodyType::Xml
+                | BodyType::Html
+                | BodyType::JavaScript
+                | BodyType::RawText
+                | BodyType::None => {}
             }
         }
 

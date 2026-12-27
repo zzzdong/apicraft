@@ -37,7 +37,12 @@ pub(super) fn generate_python(spec: &RequestSpec, vars: &[(String, String)]) -> 
 
     if spec.body_sends() {
         match spec.body_type {
-            BodyType::Json | BodyType::RawText | BodyType::None => {
+            BodyType::Json
+            | BodyType::Xml
+            | BodyType::Html
+            | BodyType::JavaScript
+            | BodyType::RawText
+            | BodyType::None => {
                 let body = py_escape(&substitute_variables(&spec.body, vars));
                 lines.push(format!("data = \"{body}\""));
                 lines.push(

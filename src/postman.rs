@@ -277,23 +277,34 @@ fn convert_request(raw: PostmanRequestRaw, name: String) -> RequestSpec {
         .filter(|h| !h.disabled)
         .map(|h| KvPair::new(h.key.clone(), h.value.clone()))
         .collect();
-    let header_is_json = headers.iter().any(|h| {
-        h.name.eq_ignore_ascii_case("content-type") && h.value.to_ascii_lowercase().contains("json")
-    });
 
     let (body_type, body, params) = match body {
         Some(body) => match body.mode.as_deref() {
             Some("raw") => {
-                let language_json = body
+                let language = body
                     .options
                     .as_ref()
                     .and_then(|o| o.raw.as_ref())
-                    .and_then(|r| r.language.as_deref())
-                    .is_some_and(|language| language.eq_ignore_ascii_case("json"));
-                let body_type = if language_json || header_is_json {
-                    BodyType::Json
-                } else {
-                    BodyType::RawText
+                    .and_then(|r| r.language.as_deref());
+                let body_type = match language.map(str::to_ascii_lowercase).as_deref() {
+                    Some("json") => BodyType::Json,
+                    Some("xml") => BodyType::Xml,
+                    Some("html") => BodyType::Html,
+                    Some("javascript") | Some("js") => BodyType::JavaScript,
+                    Some(_) => BodyType::RawText,
+                    None => {
+                        let header_media_type = headers
+                            .iter()
+                            .find(|h| h.name.eq_ignore_ascii_case("content-type"))
+                            .map(|h| h.value.to_ascii_lowercase());
+                        match header_media_type.as_deref() {
+                            Some(media) if media.contains("json") => BodyType::Json,
+                            Some(media) if media.contains("xml") => BodyType::Xml,
+                            Some(media) if media.contains("html") => BodyType::Html,
+                            Some(media) if media.contains("javascript") => BodyType::JavaScript,
+                            _ => BodyType::RawText,
+                        }
+                    }
                 };
                 (body_type, body.raw.unwrap_or_default(), Vec::new())
             }
@@ -613,11 +624,18 @@ fn export_request(name: &str, spec: &RequestSpec) -> serde_json::Value {
     }
     if spec.body_sends() {
         let body = match spec.body_type {
-            BodyType::Json | BodyType::RawText | BodyType::None => {
-                let language = if spec.body_type == BodyType::Json {
-                    "json"
-                } else {
-                    "text"
+            BodyType::Json
+            | BodyType::Xml
+            | BodyType::Html
+            | BodyType::JavaScript
+            | BodyType::RawText
+            | BodyType::None => {
+                let language = match spec.body_type {
+                    BodyType::Json => "json",
+                    BodyType::Xml => "xml",
+                    BodyType::Html => "html",
+                    BodyType::JavaScript => "javascript",
+                    _ => "text",
                 };
                 serde_json::json!({
                     "mode": "raw",
@@ -957,5 +975,54 @@ mod tests {
             }
             _ => panic!("expected request"),
         }
+    }
+
+    #[test]
+    fn parse_postman_raw_body_language_maps_to_structured_body_types() {
+        let json = r#"
+{
+  "info": { "name": "Bodies", "schema": "v2.1" },
+  "item": [
+    {
+      "name": "Xml",
+      "request": {
+        "method": "POST",
+        "url": "https://api.example.com/xml",
+        "body": { "mode": "raw", "raw": "<a/>", "options": { "raw": { "language": "xml" } } }
+      }
+    },
+    {
+      "name": "Html",
+      "request": {
+        "method": "POST",
+        "url": "https://api.example.com/html",
+        "header": [{ "key": "Content-Type", "value": "text/html" }],
+        "body": { "mode": "raw", "raw": "<p>hi</p>" }
+      }
+    },
+    {
+      "name": "Js",
+      "request": {
+        "method": "POST",
+        "url": "https://api.example.com/js",
+        "body": { "mode": "raw", "raw": "console.log(1);", "options": { "raw": { "language": "javascript" } } }
+      }
+    }
+  ]
+}
+"#;
+        let parsed = parse_postman_collection(json).expect("parse");
+        let types: Vec<BodyType> = parsed
+            .items
+            .iter()
+            .map(|item| match item {
+                PostmanItem::Request(spec) => spec.body_type,
+                PostmanItem::Folder(_, _) => unreachable!(),
+            })
+            .collect();
+        assert_eq!(
+            types,
+            vec![BodyType::Xml, BodyType::Html, BodyType::JavaScript]
+        );
     }
 }

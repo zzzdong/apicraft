@@ -378,6 +378,13 @@ fn curl_panel(input: &TextEdit, error: Option<&str>, generated: &str, cancel: El
 
 /// Request history dialog: list of previously sent requests with replay support.
 fn history_panel(s: &PostmanState, p: Paint) -> El {
+    let search = TextInput::new(&s.history_search)
+        .placeholder("Filter history…")
+        .label("Filter history")
+        .width(None)
+        .on_edit(|s: &mut PostmanState| &mut s.history_search)
+        .build(p.k)
+        .key("history-dialog-search");
     let body = col()
         .key("history-body")
         .w_full()
@@ -390,6 +397,7 @@ fn history_panel(s: &PostmanState, p: Paint) -> El {
                 .font(p.row_title())
                 .color(p.text()),
         )
+        .child(search)
         .child(crate::ui::history_list(s, p, true, Some(360.0)));
 
     ModalPanel::new("history-dialog", "Request History", ModalWidth::Wide)
@@ -569,7 +577,12 @@ fn cookies_panel(s: &PostmanState, p: Paint) -> El {
         .build(p)
 }
 
-fn runner_panel(title: &str, summary: Option<&crate::runner::RunSummary>, p: Paint) -> El {
+fn runner_panel(
+    title: &str,
+    summary: Option<&crate::runner::RunSummary>,
+    running: bool,
+    p: Paint,
+) -> El {
     let Some(summary) = summary else {
         let body = col()
             .key("runner-running")
@@ -578,10 +591,14 @@ fn runner_panel(title: &str, summary: Option<&crate::runner::RunSummary>, p: Pai
             .px(12.0)
             .py(16.0)
             .child(
-                text("Running collection…")
-                    .key("runner-running-title")
-                    .font(p.row_title())
-                    .color(p.text()),
+                text(if running {
+                    "Running collection…"
+                } else {
+                    "Run has not started yet"
+                })
+                .key("runner-running-title")
+                .font(p.row_title())
+                .color(p.text()),
             )
             .child(
                 text("Requests run in order with the active environment and extracted variables.")
@@ -589,15 +606,24 @@ fn runner_panel(title: &str, summary: Option<&crate::runner::RunSummary>, p: Pai
                     .font(p.description())
                     .color(p.muted()),
             );
-        return ModalPanel::new("runner-dialog", title, ModalWidth::Wide)
+        let mut panel = ModalPanel::new("runner-dialog", title, ModalWidth::Wide)
             .body(body)
             .button(
                 Button::new("Close")
                     .key("dialog-close")
                     .on_press(|s: &mut PostmanState| s.dialog = None)
                     .build(p),
-            )
-            .build(p);
+            );
+        if running {
+            panel = panel.button(
+                Button::new("Cancel run")
+                    .tone(ButtonTone::Danger)
+                    .key("runner-cancel")
+                    .on_press(|s: &mut PostmanState, tx: &mut Tx| s.cancel_runner(tx))
+                    .build(p),
+            );
+        }
+        return panel.build(p);
     };
     let rows: Vec<El> = summary
         .results
@@ -683,15 +709,24 @@ fn runner_panel(title: &str, summary: Option<&crate::runner::RunSummary>, p: Pai
         .gap(6.0)
         .child(
             text(format!(
-                "{} requests · {} passed · {} failed · {} ms",
+                "{} requests · {} passed · {} failed · {} ms{}",
                 summary.results.len(),
                 summary.passed(),
                 summary.failed(),
-                summary.duration_ms
+                summary.duration_ms,
+                if summary.cancelled {
+                    " · cancelled"
+                } else {
+                    ""
+                }
             ))
             .key("runner-summary")
             .font(p.meta())
-            .color(p.muted()),
+            .color(if summary.cancelled {
+                p.tone(anomaly_rune_ui::Tone::Warning)
+            } else {
+                p.muted()
+            }),
         )
         .child(col().key("runner-results").w_full().gap(0.0).children(rows));
     ModalPanel::new("runner-dialog", title, ModalWidth::Wide)
@@ -921,7 +956,9 @@ pub(crate) fn dialog_overlay(s: &PostmanState, p: Paint, layer: &mut Vec<El>) {
         Dialog::History => history_panel(s, p),
         Dialog::CodeGen { target, code } => codegen_panel(*target, code, p),
         Dialog::Cookies => cookies_panel(s, p),
-        Dialog::Runner { title } => runner_panel(title, s.runner_summary.as_ref(), p),
+        Dialog::Runner { title } => {
+            runner_panel(title, s.runner_summary.as_ref(), s.runner_running, p)
+        }
     };
 
     ModalSheet::new("dialog-sheet", panel)

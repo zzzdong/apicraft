@@ -360,8 +360,8 @@ fn openapi_and_postman_imports_populate_the_collection_tree() {
   }
 }
 "#;
-    let requests = crate::openapi::parse_openapi(openapi_json).expect("parse swagger");
-    let folder_id = crate::openapi::import_openapi_requests(&mut rt.state, requests);
+    let parsed = crate::openapi::parse_openapi(openapi_json).expect("parse swagger");
+    let folder_id = crate::openapi::import_openapi_parsed(&mut rt.state, parsed);
     let folder = rt
         .state
         .active_workspace()
@@ -376,7 +376,13 @@ fn openapi_and_postman_imports_populate_the_collection_tree() {
     let crate::state::TreeNode::Request { draft, .. } = &children[0] else {
         panic!("expected request");
     };
-    assert_eq!(draft.url.text, "https://api.example.com/v1/users/{{id}}");
+    assert_eq!(draft.url.text, "{{base_url}}/users/{{id}}");
+    assert!(
+        rt.state
+            .active_environment_vars()
+            .iter()
+            .any(|(key, value)| { key == "base_url" && value == "https://api.example.com/v1" })
+    );
     assert_eq!(draft.query_params.len(), 1);
     assert_eq!(draft.query_params[0].name.text, "expand");
 

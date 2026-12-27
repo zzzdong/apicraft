@@ -120,6 +120,7 @@ impl RequestSnapshot {
                 RequestTab::Auth => "auth",
                 RequestTab::Tests => "tests",
                 RequestTab::Variables => "variables",
+                RequestTab::Description => "description",
             }
             .to_owned(),
             headers: spec.headers.iter().map(KvSnapshot::from_pair).collect(),
@@ -196,6 +197,7 @@ impl RequestSnapshot {
                 "auth" => RequestTab::Auth,
                 "tests" => RequestTab::Tests,
                 "variables" => RequestTab::Variables,
+                "description" => RequestTab::Description,
                 _ => RequestTab::Headers,
             },
             headers: ui_pairs(self.headers),
@@ -760,6 +762,9 @@ mod tests {
             let draft = state.active_draft_mut().unwrap();
             draft.tests_enabled = true;
             draft.tests = TextEdit::new("expect(response.status).to.equal(200);");
+            draft.active_tab = RequestTab::Description;
+            draft.description = TextEdit::new("Invoice summary endpoint");
+            draft.tags = vec![TextEdit::new("billing"), TextEdit::new("v1")];
             draft
                 .response_variables
                 .push(crate::state::ResponseVariable::new(
@@ -777,6 +782,16 @@ mod tests {
         let draft = loaded.active_draft().unwrap();
         assert!(draft.tests_enabled);
         assert_eq!(draft.tests.text, "expect(response.status).to.equal(200);");
+        assert_eq!(draft.active_tab, RequestTab::Description);
+        assert_eq!(draft.description.text, "Invoice summary endpoint");
+        assert_eq!(
+            draft
+                .tags
+                .iter()
+                .map(|t| t.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["billing", "v1"]
+        );
         assert_eq!(draft.response_variables.len(), 1);
         assert_eq!(
             draft.variable_pickers.len(),
@@ -837,5 +852,17 @@ mod tests {
         assert!(state.cookie_jar.cookies.is_empty());
         assert!(state.history.is_empty());
         assert_eq!(state.next_history_id, 1);
+    }
+
+    #[test]
+    fn every_body_type_roundtrips_through_its_id() {
+        for body_type in crate::state::BodyType::ALL {
+            assert_eq!(
+                crate::state::BodyType::from_id(body_type.id()),
+                body_type,
+                "body type id {} must roundtrip",
+                body_type.id()
+            );
+        }
     }
 }

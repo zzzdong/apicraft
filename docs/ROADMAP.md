@@ -22,12 +22,13 @@ clean and modular.
 
 ## Current status
 
-Implemented and covered by the headless test suite (125 tests):
+Implemented and covered by the headless test suite (134 tests):
 
 - **Requests:** 9 HTTP methods; params, headers, auth (Basic, Bearer, API Key, Digest); bodies
-  (none, urlencoded, multipart with binary files, JSON, raw text); `{{var}}` substitution
-  including dynamic variables (`{{$timestamp}}`, `{{$isoTimestamp}}`, `{{$guid}}`,
-  `{{$randomInt}}`); import of URL query strings into the Params table.
+  (none, urlencoded, multipart with binary files, JSON, XML, HTML, JavaScript, raw text);
+  request description and tag editing (Description tab); `{{var}}` substitution including dynamic
+  variables (`{{$timestamp}}`, `{{$isoTimestamp}}`, `{{$guid}}`, `{{$randomInt}}`); import of URL
+  query strings into the Params table.
 - **Transport & safety:** hyper HTTP/1.1 + HTTP/2, TLS via rustls/native roots, opt-in invalid
   cert ignore, mTLS client certificates, system/custom proxy with CONNECT tunneling, timeouts,
   response size cap, streaming large responses to disk, in-flight cancellation.
@@ -35,36 +36,38 @@ Implemented and covered by the headless test suite (125 tests):
   post-response assertions (`pm.assert`), response variable extraction (JSON path, regex,
   header) shared with later requests and the collection runner.
 - **Collections & execution:** workspaces, folders, drag-and-drop ordering, clone/rename/delete,
-  request tabs, collection search/filter, **collection runner** with per-request status/tests and
-  shared variables/cookies.
+  request tabs, collection search/filter (name/method/URL/description/tags), **collection
+  runner** with per-request status/tests, shared variables/cookies and cooperative cancellation.
 - **Persistence:** auto-save, versioned state, cookies and request history persisted, workspace
-  JSON import/export, **Postman Collection v2.1 export** and improved import (JSON body
-  detection, structured query params, collection variables → environment).
+  JSON import/export, **Postman Collection v2.1 export** and improved import (structured body
+  types, structured query params, collection variables → environment).
 - **Response viewing:** format-aware pretty printing (JSON/XML/HTML), Raw/Headers/Test Results
   tabs, copy active view, save response (streamed or in-memory), status/time/size metrics.
-- **Interop & codegen:** cURL import/export, OpenAPI 3.x / Swagger 2.0 import, Postman import,
-  code generation dialog with copy for 8 targets: cURL, Python, Node.js, Go, PowerShell, Java,
-  C#, Rust.
+- **Interop & codegen:** cURL import/export, **OpenAPI 3.x / Swagger 2.0 import v2** (`$ref`
+  resolution, schema-derived examples, parameter examples/defaults, security schemes → auth,
+  servers → `base_url` environment, grouping by tag), Postman import, code generation dialog with
+  copy for 8 targets: cURL, Python, Node.js, Go, PowerShell, Java, C#, Rust.
 - **Cookies:** RFC 6265-style jar (domain/path/secure/expiry), cookie manager dialog to inspect
   and delete cookies.
 - **Usability:** Cancel button while sending, Ctrl/Cmd+Enter send, Ctrl/Cmd+N new request,
-  Ctrl/Cmd+W close tab, sidebar environment edit/delete and "No environment" selection.
+  Ctrl/Cmd+W close tab, sidebar environment edit/delete and "No environment" selection,
+  history search and per-entry delete.
 
 ## Gap analysis vs. mainstream clients
 
 | Area | Postman / Hoppscotch / Bruno / Insomnia | APICraft today | Priority |
 | --- | --- | --- | --- |
 | Request auth | OAuth 2.0, AWS SigV4, Hawk, etc. | Basic, Bearer, API Key, Digest | P1 |
-| Body types | Raw with content-type picker (XML/HTML/JS), binary file body, GraphQL | JSON + text; form types | P0 |
+| Body types | Custom raw content-type picker, binary file body, GraphQL | JSON, XML, HTML, JavaScript, text; form types | P1 |
 | Collections | Folder/collection auth & scripts inheritance, per-folder variables | Flat requests + runner | P0 |
-| Collection runner | Iterations, data files, parallel, live progress, stop | Sequential, async, full summary | P1 |
-| OpenAPI import | Generated examples from schemas, `$ref`, security schemes, servers → env | Operations/params/example bodies | P0 |
+| Collection runner | Iterations, data files, parallel, live progress | Sequential, async, cancel, summary | P1 |
+| OpenAPI import | `$ref`, examples, security, servers | `$ref`, schema examples, security, servers → env, tags | P1 done |
 | Response viewing | Image preview, binary hex view, response search, saved examples | Text formats + test results | P0 |
 | Scripting API | Full `pm.*` API (env/variables/request/response/test/expect) | `setHeader`/`setQuery`/`getEnv`, `pm.assert`, response variables | P1 |
 | Code generation | 15+ languages/frameworks, editable output | 8 languages in a dialog | P1 |
 | Environments | Multiple envs/globs, secrets, dynamic vars, edit from sidebar | Per-workspace envs, edit/delete, dynamic vars | P0 done |
 | Cookies | Manager, persisted, import/export | Manager, persisted | P1 |
-| History | Persisted, searchable, replay | Persisted + replay | P1 |
+| History | Persisted, searchable, replay | Persisted, searchable, replay, per-entry delete | P1 done |
 | Workspaces | Git-friendly files, cloud sync | JSON workspace export/import | P2 |
 | Protocols | WebSocket, SSE, gRPC, GraphQL subscriptions | HTTP only | P2 |
 
@@ -77,21 +80,21 @@ dynamic variables, URL query import into Params, 8 codegen targets with copy dia
 in-flight requests, save in-memory responses, sidebar search, environment management in sidebar,
 keyboard shortcuts, per-language codegen modules.
 
-### M2 — Collection modeling & API exploration (next)
+### M2 — Collection modeling & API exploration (in progress)
+
+Done: OpenAPI import v2, XML/HTML/JavaScript body types, request Description/tag tab feeding
+sidebar search, history search + delete, cooperative runner cancellation.
 
 1. **Folder/collection-level auth and pre-request scripts** with request-level override.
-2. **OpenAPI import v2:** resolve `$ref`, synthesize body examples from schemas, map
-   `securitySchemes` to `AuthSpec`, create an environment from `servers`, group by tags.
-3. **Body types & content types:** raw body content-type picker (XML, HTML, JavaScript, YAML),
-   binary file body, GraphQL body mode.
-4. **Response viewer:** image preview for image content types, binary/hex notice, body search.
-5. **Request metadata UI:** description and tags editing/surfacing in the sidebar.
-6. **History UX:** search/filter, per-workspace history, delete single entry, copy/export.
+2. **Body types & content types:** custom raw content-type picker (YAML etc.), binary file body,
+   GraphQL body mode.
+3. **Response viewer:** image preview for image content types, binary/hex notice, body search.
+4. **History UX follow-up:** per-workspace history, copy/export entries.
 
 ### M3 — Runner, scripting & automation
 
-1. **Runner UX:** progress/cancel, iterations and JSON/CSV data files, global assertions summary,
-   export run report.
+1. **Runner UX:** progress, iterations and JSON/CSV data files, global assertions summary,
+   export run report (cancel done).
 2. **Script API compatibility layer:** `pm.environment.get/set`, `pm.variables`,
    `pm.response.json()`, `pm.test`, `pm.expect` basics, post-response variables; keep the
    sandbox limits.

@@ -7,6 +7,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 ## [Unreleased]
 
 ### Added
+- **OpenAPI import v2**: local `$ref` resolution, schema-derived request body examples (object/array/primitive/allOf/oneOf), parameter examples/defaults, security schemes mapped to AuthSpec (Basic/Bearer/API Key/Digest/OAuth stub), server URL mapped to a `{{base_url}}` environment, requests grouped into folders by first tag, and form/multipart bodies from Swagger 2 parameters.
+- **Body types**: `application/xml`, `text/html` and `application/javascript` raw bodies with syntax highlighting, matching code generation, Postman import/export and OpenAPI content-type mapping.
+- **Request Description tab**: edit request documentation and tags; tags and description are persisted, exported to Postman descriptions, and matched by sidebar search.
+- **History UX**: search history by method/URL/status, delete individual entries, and an empty-filter state.
+- **Collection runner cancellation**: cooperative cancel button while running, cancelled runs land with a `cancelled` marker in the summary.
 - **Collection runner**: run a folder (or request) sequentially with the active environment, shared pre-request scripts, extracted variables, cookies and post-response tests; results open in a runner dialog with per-request status and pass/fail summary.
 - **Cookie manager**: `Cookies` dialog from the app bar (with a list of stored cookies, flags, delete/clear all); cookies and request history are now persisted in the state file.
 - **Postman Collection v2.1 export** for the active workspace (button in the workspace file row); Postman import now strips query strings into Params, detects JSON raw bodies, maps collection variables to a dedicated environment, and supports structured API key location and digest auth.
@@ -57,5 +62,5 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Technical notes
 - `#![forbid(unsafe_code)]`
-- 125 unit and integration tests
+- 134 unit and integration tests
 - Release profile enables LTO, `codegen-units = 1`, and `panic = "abort"` for smaller/faster binaries

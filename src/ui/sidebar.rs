@@ -54,7 +54,7 @@ fn node_matches(node: &TreeNode, query_lower: &str) -> bool {
             );
             for tag in &draft.tags {
                 haystack.push(' ');
-                haystack.push_str(tag);
+                haystack.push_str(&tag.text);
             }
             region_contains(&haystack.to_ascii_lowercase(), query_lower)
         }
@@ -651,6 +651,13 @@ fn history_panel(s: &PostmanState, p: Paint) -> El {
         )
         .child(history_actions(p));
 
+    let search = TextInput::new(&s.history_search)
+        .placeholder("Filter history…")
+        .label("Filter history")
+        .width(None)
+        .on_edit(|s: &mut PostmanState| &mut s.history_search)
+        .build(p.k)
+        .key("history-search");
     let body = col()
         .key("history-body")
         .w_full()
@@ -660,6 +667,7 @@ fn history_panel(s: &PostmanState, p: Paint) -> El {
         .px(12.0)
         .py(10.0)
         .child(header)
+        .child(search)
         .child(crate::ui::history_list(s, p, false, None));
 
     surface::apply(body, p, SurfaceLevel::Card, p.m.radii.lg)

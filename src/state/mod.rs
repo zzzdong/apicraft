@@ -140,10 +140,13 @@ pub struct PostmanState {
     pub drag_target: Option<DragTarget>,
     /// Sidebar collection filter text.
     pub collection_search: TextEdit,
+    /// Request history filter text.
+    pub history_search: TextEdit,
     /// Latest-wins in-flight collection run.
     pub runner_latest: crate::runner::RunnerLatest,
     pub runner_running: bool,
     pub runner_summary: Option<crate::runner::RunSummary>,
+    pub(crate) runner_cancel: Option<tokio_util::sync::CancellationToken>,
 }
 
 /// Response body panel tab selection.
@@ -223,9 +226,11 @@ impl Default for PostmanState {
             sidebar_tab: SidebarTab::Collection,
             drag_target: None,
             collection_search: TextEdit::new(""),
+            history_search: TextEdit::new(""),
             runner_latest: rune::Latest::default(),
             runner_running: false,
             runner_summary: None,
+            runner_cancel: None,
         };
 
         let ws_id = state.take_id();
@@ -897,6 +902,10 @@ impl PostmanState {
     }
 
     /// Replay a history entry by restoring the captured request into the active draft.
+    pub fn delete_history_entry(&mut self, id: u64) {
+        self.history.retain(|entry| entry.id != id);
+    }
+
     pub fn replay_history_entry(&mut self, id: u64) {
         let entry = match self.history.iter().find(|e| e.id == id) {
             Some(e) => e.clone(),

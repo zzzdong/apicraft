@@ -180,3 +180,48 @@ fn runner_shares_extracted_variables_between_requests() {
         second.request_line
     );
 }
+
+#[test]
+fn runner_can_be_cancelled_while_running() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind slow runner server");
+    let addr = listener.local_addr().expect("addr");
+    thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let _ = read_request(&stream);
+            thread::sleep(Duration::from_millis(500));
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+        }
+    });
+    let mut rt = runtime();
+    let get_id = rt.state.request_id_named("Get hello").unwrap();
+    rt.update(|s, _| {
+        if let Some(workspace) = s
+            .workspaces
+            .iter_mut()
+            .find(|ws| ws.id == s.active_workspace_id)
+        {
+            workspace.environments[0].vars[0].value = TextEdit::new(format!("http://{addr}"));
+        }
+    });
+    rt.update(|s, tx| s.run_node(get_id, tx));
+    rt.frame(0.0);
+    assert!(rt.find("runner-dialog").is_some());
+    assert!(
+        rt.find("runner-cancel").is_some(),
+        "running collection can be cancelled"
+    );
+    rt.click("runner-cancel");
+    let summary = wait_for_runner(&mut rt);
+    assert!(
+        summary.cancelled,
+        "summary marks the run as cancelled: {summary:?}"
+    );
+    assert!(!rt.state.runner_running);
+    assert!(
+        summary.results.is_empty() || summary.results.iter().all(|r| r.error.is_some()),
+        "no request should have succeeded after cancel: {summary:?}"
+    );
+    rt.frame(0.0);
+    assert!(rt.find("runner-summary").is_some());
+}

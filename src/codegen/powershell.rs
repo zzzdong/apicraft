@@ -40,7 +40,12 @@ pub(super) fn generate_powershell(spec: &RequestSpec, vars: &[(String, String)])
     }
     if spec.body_sends() {
         match spec.body_type {
-            BodyType::Json | BodyType::RawText | BodyType::None => {
+            BodyType::Json
+            | BodyType::Xml
+            | BodyType::Html
+            | BodyType::JavaScript
+            | BodyType::RawText
+            | BodyType::None => {
                 let body = ps_escape(&substitute_variables(&spec.body, vars));
                 lines.push(format!("$body = \"{body}\""));
                 args.push("-Body $body".to_owned());

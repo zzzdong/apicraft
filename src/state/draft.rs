@@ -25,10 +25,11 @@ pub enum RequestTab {
     Auth,
     Tests,
     Variables,
+    Description,
 }
 
 impl RequestTab {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Headers,
         Self::Body,
         Self::Script,
@@ -36,6 +37,7 @@ impl RequestTab {
         Self::Auth,
         Self::Tests,
         Self::Variables,
+        Self::Description,
     ];
 
     pub const fn key(self) -> &'static str {
@@ -47,6 +49,7 @@ impl RequestTab {
             Self::Auth => "tab-auth",
             Self::Tests => "tab-tests",
             Self::Variables => "tab-variables",
+            Self::Description => "tab-description",
         }
     }
 
@@ -59,6 +62,7 @@ impl RequestTab {
             Self::Auth => "Auth",
             Self::Tests => "Tests",
             Self::Variables => "Response Variables",
+            Self::Description => "Description",
         }
     }
 }
@@ -75,16 +79,25 @@ pub enum BodyType {
     MultipartForm,
     /// `application/json` raw text.
     Json,
+    /// Raw `application/xml` body.
+    Xml,
+    /// Raw `text/html` body.
+    Html,
+    /// Raw `application/javascript` body.
+    JavaScript,
     /// Plain text, `text/plain; charset=utf-8`.
     RawText,
 }
 
 impl BodyType {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 8] = [
         Self::None,
         Self::UrlEncoded,
         Self::MultipartForm,
         Self::Json,
+        Self::Xml,
+        Self::Html,
+        Self::JavaScript,
         Self::RawText,
     ];
 
@@ -95,6 +108,9 @@ impl BodyType {
             Self::UrlEncoded => "body-type-urlencoded",
             Self::MultipartForm => "body-type-form-data",
             Self::Json => "body-type-json",
+            Self::Xml => "body-type-xml",
+            Self::Html => "body-type-html",
+            Self::JavaScript => "body-type-javascript",
             Self::RawText => "body-type-text",
         }
     }
@@ -105,6 +121,9 @@ impl BodyType {
             Self::UrlEncoded => "application/x-www-form-urlencoded",
             Self::MultipartForm => "multipart/form-data",
             Self::Json => "application/json",
+            Self::Xml => "application/xml",
+            Self::Html => "text/html",
+            Self::JavaScript => "application/javascript",
             Self::RawText => "text/plain",
         }
     }
@@ -115,6 +134,9 @@ impl BodyType {
             Self::UrlEncoded => "urlencoded",
             Self::MultipartForm => "form-data",
             Self::Json => "json",
+            Self::Xml => "xml",
+            Self::Html => "html",
+            Self::JavaScript => "javascript",
             Self::RawText => "text",
         }
     }
@@ -124,6 +146,9 @@ impl BodyType {
             "urlencoded" => Self::UrlEncoded,
             "form-data" => Self::MultipartForm,
             "json" => Self::Json,
+            "xml" => Self::Xml,
+            "html" => Self::Html,
+            "javascript" => Self::JavaScript,
             "text" => Self::RawText,
             _ => Self::None,
         }
@@ -133,7 +158,13 @@ impl BodyType {
     pub const fn sends_body(self) -> bool {
         matches!(
             self,
-            Self::UrlEncoded | Self::MultipartForm | Self::Json | Self::RawText
+            Self::UrlEncoded
+                | Self::MultipartForm
+                | Self::Json
+                | Self::Xml
+                | Self::Html
+                | Self::JavaScript
+                | Self::RawText
         )
     }
 
@@ -143,6 +174,9 @@ impl BodyType {
             Self::UrlEncoded => Some("application/x-www-form-urlencoded"),
             Self::MultipartForm => Some("multipart/form-data"),
             Self::Json => Some("application/json"),
+            Self::Xml => Some("application/xml"),
+            Self::Html => Some("text/html; charset=utf-8"),
+            Self::JavaScript => Some("application/javascript"),
             Self::RawText => Some("text/plain; charset=utf-8"),
             Self::None => None,
         }
@@ -740,7 +774,7 @@ pub struct RequestDraft {
     /// Human-readable request description.
     pub description: TextEdit,
     /// Request tags for organization and filtering.
-    pub tags: Vec<String>,
+    pub tags: Vec<TextEdit>,
     pub script_enabled: bool,
     pub script: TextEdit,
     pub script_output: TextEdit,
@@ -815,7 +849,12 @@ impl RequestDraft {
             body_type: self.body_type,
             body: self.body.text.clone(),
             description: self.description.text.clone(),
-            tags: self.tags.clone(),
+            tags: self
+                .tags
+                .iter()
+                .map(|tag| tag.text.trim().to_owned())
+                .filter(|tag| !tag.is_empty())
+                .collect(),
             auth: self.auth.to_spec(),
             script_enabled: self.script_enabled,
             script: self.script.text.clone(),
@@ -845,7 +884,7 @@ impl RequestDraft {
         self.body_type = spec.body_type;
         self.body = TextEdit::new(spec.body);
         self.description = TextEdit::new(spec.description);
-        self.tags = spec.tags;
+        self.tags = spec.tags.into_iter().map(TextEdit::new).collect();
         self.auth = AuthConfig {
             auth_type: spec.auth.auth_type,
             username: TextEdit::new(spec.auth.username),

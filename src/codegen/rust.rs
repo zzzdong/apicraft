@@ -34,7 +34,12 @@ pub(super) fn generate_rust(spec: &RequestSpec, vars: &[(String, String)]) -> St
     }
     if spec.body_sends() {
         match spec.body_type {
-            BodyType::Json | BodyType::RawText | BodyType::None => {
+            BodyType::Json
+            | BodyType::Xml
+            | BodyType::Html
+            | BodyType::JavaScript
+            | BodyType::RawText
+            | BodyType::None => {
                 let body = rs_escape(&substitute_variables(&spec.body, vars));
                 lines.push(format!("        .body(\"{body}\")"));
             }

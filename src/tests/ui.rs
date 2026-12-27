@@ -924,3 +924,108 @@ fn variables_rows_and_sidebar_headers_stay_inside_their_containers() {
         header.rect
     );
 }
+
+#[test]
+fn description_tab_edits_docs_and_tags_and_feeds_search() {
+    let mut rt = runtime();
+    let get_id = rt.state.request_id_named("Get hello").unwrap();
+    rt.click("tab-description");
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.active_draft().unwrap().active_tab,
+        RequestTab::Description
+    );
+    assert!(rt.find("description-panel").is_some());
+    assert!(rt.find("request-description").is_some());
+    assert!(rt.find("tags-empty").is_some());
+    assert!(rt.find("add-tag").is_some());
+
+    rt.click("add-tag");
+    rt.frame(0.0);
+    assert_eq!(rt.state.active_draft().unwrap().tags.len(), 1);
+    assert!(rt.find("tag-input-0").is_some());
+    assert!(rt.find("tag-remove-0").is_some());
+
+    rt.update(|s, _| {
+        let draft = s.active_draft_mut().unwrap();
+        draft.tags[0] = TextEdit::new("billing");
+        draft.description = TextEdit::new("Fetches the invoice summary");
+    });
+    rt.frame(0.0);
+
+    rt.update(|s, _| s.collection_search = TextEdit::new("billing"));
+    rt.frame(0.0);
+    assert!(
+        rt.find(&format!("tree-node-{get_id}")).is_some(),
+        "tag text matches sidebar filter"
+    );
+    rt.update(|s, _| s.collection_search = TextEdit::new("invoice"));
+    rt.frame(0.0);
+    assert!(
+        rt.find(&format!("tree-node-{get_id}")).is_some(),
+        "description text matches sidebar filter"
+    );
+
+    rt.update(|s, _| {
+        s.collection_search = TextEdit::new("");
+        s.active_draft_mut().unwrap().active_tab = RequestTab::Description;
+    });
+    rt.frame(0.0);
+    rt.click("tag-remove-0");
+    rt.frame(0.0);
+    assert!(rt.state.active_draft().unwrap().tags.is_empty());
+    assert!(rt.find("tags-empty").is_some());
+}
+
+#[test]
+fn history_search_filters_and_delete_removes_single_entry() {
+    let mut rt = runtime();
+    rt.update(|s, _| {
+        s.history.push(RequestHistoryEntry::new(
+            1,
+            "GET".to_owned(),
+            "https://httpbin.org/get".to_owned(),
+            200,
+            "OK".to_owned(),
+            12,
+            "{}".to_owned(),
+            vec![],
+        ));
+        s.history.push(RequestHistoryEntry::new(
+            2,
+            "POST".to_owned(),
+            "http://127.0.0.1:8787/echo".to_owned(),
+            201,
+            "Created".to_owned(),
+            20,
+            "{}".to_owned(),
+            vec![],
+        ));
+        s.next_history_id = 3;
+        s.sidebar_tab = SidebarTab::History;
+    });
+    rt.frame(0.0);
+    assert!(rt.find("history-search").is_some());
+    assert!(rt.find("history-row-0").is_some());
+    assert!(rt.find("history-row-1").is_some());
+    assert!(rt.find("history-delete-0").is_some());
+
+    rt.update(|s, _| s.history_search = TextEdit::new("httpbin"));
+    rt.frame(0.0);
+    assert!(rt.find("history-row-0").is_some());
+    assert!(rt.find("history-row-1").is_none());
+
+    rt.click("history-delete-0");
+    rt.frame(0.0);
+    assert_eq!(rt.state.history.len(), 1);
+    assert_eq!(rt.state.history[0].id, 2);
+    assert!(rt.find("history-no-match").is_some());
+
+    rt.update(|s, _| s.history_search = TextEdit::new("created"));
+    rt.frame(0.0);
+    assert!(
+        rt.find("history-row-0").is_some(),
+        "status reason is searchable"
+    );
+    assert!(rt.find("history-no-match").is_none());
+}

@@ -87,10 +87,18 @@ fn csharp_content_expr(
         return None;
     }
     match spec.body_type {
-        BodyType::Json | BodyType::RawText | BodyType::None => {
+        BodyType::Json
+        | BodyType::Xml
+        | BodyType::Html
+        | BodyType::JavaScript
+        | BodyType::RawText
+        | BodyType::None => {
             let body = cs_escape(&substitute_variables(&spec.body, vars));
             let media_type = match spec.body_type {
                 BodyType::Json => "application/json",
+                BodyType::Xml => "application/xml",
+                BodyType::Html => "text/html",
+                BodyType::JavaScript => "application/javascript",
                 _ => "text/plain",
             };
             Some(format!(

@@ -5,6 +5,7 @@
 use std::time::Instant;
 
 use rune::{Latest, Tx};
+use tokio_util::sync::CancellationToken;
 
 use crate::state::draft::build_digest_authorization;
 use crate::state::http::{execute_http, run_post_response_script, substitute_variables};
@@ -39,6 +40,7 @@ impl RunResult {
 pub struct RunSummary {
     pub results: Vec<RunResult>,
     pub duration_ms: u64,
+    pub cancelled: bool,
 }
 
 impl RunSummary {
@@ -75,16 +77,31 @@ pub fn run_requests(
     env_vars: Vec<(String, String)>,
     settings: AppSettings,
     mut cookie_jar: CookieJar,
+    cancel: CancellationToken,
 ) -> RunSummary {
     let started = Instant::now();
     let mut vars = env_vars;
     let mut results = Vec::with_capacity(requests.len());
     for (name, spec) in requests {
-        results.push(run_one(&name, &spec, &mut vars, &settings, &mut cookie_jar));
+        if cancel.is_cancelled() {
+            break;
+        }
+        results.push(run_one(
+            &name,
+            &spec,
+            &mut vars,
+            &settings,
+            &mut cookie_jar,
+            cancel.clone(),
+        ));
+        if cancel.is_cancelled() {
+            break;
+        }
     }
     RunSummary {
         results,
         duration_ms: started.elapsed().as_millis() as u64,
+        cancelled: cancel.is_cancelled(),
     }
 }
 
@@ -94,6 +111,7 @@ fn run_one(
     vars: &mut Vec<(String, String)>,
     settings: &AppSettings,
     cookie_jar: &mut CookieJar,
+    cancel: CancellationToken,
 ) -> RunResult {
     let started = Instant::now();
     let mut result = RunResult {
@@ -122,7 +140,6 @@ fn run_one(
     };
     result.url = compiled.url.clone();
 
-    let cancel = tokio_util::sync::CancellationToken::new();
     let mut outcome = execute_http(compiled.clone(), settings.clone(), cancel.clone());
     if let Ok(ref response) = outcome
         && response.status == 401
@@ -214,12 +231,22 @@ impl PostmanState {
         let env_vars = self.active_environment_vars();
         let settings = self.settings.clone();
         let cookie_jar = self.cookie_jar.clone();
+        let cancel = CancellationToken::new();
+        self.runner_cancel = Some(cancel.clone());
         self.runner_running = true;
         self.runner_summary = None;
         self.dialog = Some(Dialog::Runner { title });
         self.runner_latest.request((), move |()| {
-            run_requests(requests, env_vars, settings, cookie_jar)
+            run_requests(requests, env_vars, settings, cookie_jar, cancel)
         });
+        tx.instant();
+    }
+
+    /// Cancels the in-flight collection run; the summary lands as cancelled.
+    pub fn cancel_runner(&mut self, tx: &mut Tx) {
+        if let Some(token) = &self.runner_cancel {
+            token.cancel();
+        }
         tx.instant();
     }
 
@@ -229,6 +256,7 @@ impl PostmanState {
             return false;
         };
         self.runner_running = false;
+        self.runner_cancel = None;
         self.runner_summary = Some(summary);
         true
     }

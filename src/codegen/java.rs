@@ -88,7 +88,12 @@ fn body_expr_java(
         return None;
     }
     match spec.body_type {
-        BodyType::Json | BodyType::RawText | BodyType::None => {
+        BodyType::Json
+        | BodyType::Xml
+        | BodyType::Html
+        | BodyType::JavaScript
+        | BodyType::RawText
+        | BodyType::None => {
             let body = java_escape(&substitute_variables(&spec.body, vars));
             Some(format!("HttpRequest.BodyPublishers.ofString(\"{body}\")"))
         }

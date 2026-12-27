@@ -42,7 +42,11 @@ pub(super) fn generate_node(spec: &RequestSpec, vars: &[(String, String)]) -> St
                     .unwrap_or(body);
                 lines.push(format!("  body: `{}`,", js_escape(&json)));
             }
-            BodyType::RawText | BodyType::None => {
+            BodyType::Xml
+            | BodyType::Html
+            | BodyType::JavaScript
+            | BodyType::RawText
+            | BodyType::None => {
                 lines.push(format!(
                     "  body: `{}`,",
                     js_escape(&substitute_variables(&spec.body, vars))

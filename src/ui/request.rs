@@ -640,6 +640,9 @@ pub(crate) fn body_panel(s: &PostmanState, p: Paint, layer: &mut Vec<El>) -> El 
 
         let language = match draft.body_type {
             BodyType::Json => Some("json"),
+            BodyType::Xml => Some("xml"),
+            BodyType::Html => Some("html"),
+            BodyType::JavaScript => Some("javascript"),
             BodyType::RawText => crate::ui::response::detect_body_language(body_text),
             _ => None,
         };
@@ -1083,6 +1086,7 @@ pub(crate) fn request_tabs(s: &PostmanState, p: Paint) -> El {
         RequestTab::Auth => caption(p, "Basic Auth · Bearer Token · API Key · Digest Auth"),
         RequestTab::Tests => caption(p, "Assertions · pm.assert API"),
         RequestTab::Variables => caption(p, "Response Variables"),
+        RequestTab::Description => caption(p, "Request docs & tags"),
     };
     row()
         .key("request-tabs")
@@ -1299,5 +1303,132 @@ pub(crate) fn request_tab_panel(s: &PostmanState, p: Paint, layer: &mut Vec<El>)
         RequestTab::Auth => auth_panel(s, p, layer),
         RequestTab::Tests => tests_panel(s, p),
         RequestTab::Variables => variables_panel(s, p, layer),
+        RequestTab::Description => description_panel(s, p),
     }
+}
+
+/// Description tab: request documentation and tags (searchable from the sidebar).
+pub(crate) fn description_panel(s: &PostmanState, p: Paint) -> El {
+    let draft = s.active_draft().expect("active request draft");
+    let description = TextArea::new(&draft.description)
+        .rows(5)
+        .width(None)
+        .label("Description")
+        .placeholder("What does this request do? Markdown is kept as plain text.")
+        .on_edit(|s: &mut PostmanState| {
+            &mut s.active_draft_mut().expect("active draft").description
+        })
+        .build(p.k)
+        .key("request-description");
+
+    let tag_rows: Vec<El> = draft
+        .tags
+        .iter()
+        .enumerate()
+        .map(|(index, tag)| {
+            let input = TextInput::new(tag)
+                .placeholder("Tag name")
+                .width(None)
+                .on_edit(move |s: &mut PostmanState| {
+                    &mut s.active_draft_mut().expect("active draft").tags[index]
+                })
+                .build(p.k)
+                .key(format!("tag-input-{index}"));
+            let remove = icon_btn(
+                &icons::CLOSE_SMALL,
+                "Remove tag",
+                IconButtonVariant::GhostDanger,
+            )
+            .on_press(move |s: &mut PostmanState| {
+                if let Some(draft) = s.active_draft_mut()
+                    && index < draft.tags.len()
+                {
+                    draft.tags.remove(index);
+                }
+            })
+            .build(p.k)
+            .key(format!("tag-remove-{index}"));
+            row()
+                .key(format!("tag-row-{index}"))
+                .w_full()
+                .gap(4.0)
+                .center_y()
+                .child(
+                    col()
+                        .key("tag-input-wrap")
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .child(input),
+                )
+                .child(remove)
+        })
+        .collect();
+    let tags_list: El = if tag_rows.is_empty() {
+        text("No tags yet")
+            .key("tags-empty")
+            .font(p.description())
+            .color(p.muted())
+    } else {
+        col().key("tags-list").w_full().gap(4.0).children(tag_rows)
+    };
+    let add_tag = Button::new("Add tag")
+        .size(anomaly_rune_ui::ButtonSize::Small)
+        .key("add-tag")
+        .on_press(|s: &mut PostmanState| {
+            if let Some(draft) = s.active_draft_mut() {
+                draft.tags.push(TextEdit::new(""));
+            }
+        })
+        .build(p);
+    let tags_col = col()
+        .key("tags-column")
+        .w(260.0)
+        .shrink()
+        .h_full()
+        .gap(6.0)
+        .child(
+            text("Tags")
+                .key("tags-label")
+                .font(p.meta())
+                .color(p.muted()),
+        )
+        .child(
+            col()
+                .key("tags-viewport")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(tags_list),
+        )
+        .child(add_tag);
+
+    let content = row()
+        .key("description-panel")
+        .w_full()
+        .h(REQUEST_PANEL_H)
+        .min_h(0.0)
+        .gap(12.0)
+        .px(12.0)
+        .py(8.0)
+        .child(
+            col()
+                .key("description-column")
+                .grow(1.0)
+                .min_w(0.0)
+                .h_full()
+                .gap(6.0)
+                .child(
+                    text("Description")
+                        .key("description-label")
+                        .font(p.meta())
+                        .color(p.muted()),
+                )
+                .child(description),
+        )
+        .child(tags_col);
+
+    surface::apply(content, p, SurfaceLevel::Card, p.m.radii.lg)
 }
