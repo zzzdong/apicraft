@@ -20,6 +20,10 @@ A modern HTTP client for API testing and debugging, built on **Rune**, **anomaly
 - **Auto-save**: State, cookies and history are automatically persisted to disk
 - **Request tabs**: Multiple concurrent requests, each with independent in-flight state; keyboard shortcuts (Ctrl/Cmd+Enter send, Ctrl/Cmd+N new request, Ctrl/Cmd+W close tab)
 
+## Download
+
+Prebuilt Windows packages are published on the [Releases](https://github.com/zzzdong/apicraft/releases) page. Download `apicraft-v<version>-windows-x64.zip`, extract it and run `apicraft.exe` — no installer or runtime is required.
+
 ## Building
 
 ```bash
@@ -30,7 +34,7 @@ The release binary is at `target/release/apicraft.exe`.
 
 ### Prerequisites
 
-- Rust 1.82+ (edition 2024)
+- Rust 1.88+ (edition 2024, `let` chains)
 - Windows (primary target), macOS and Linux should work where the Rune GUI stack supports them
 
 ## Running
@@ -55,6 +59,8 @@ State is saved to `%APPDATA%\APICraft\state.json` on Windows (override with `API
 
 ```bash
 cargo test
+cargo clippy --all-targets -- -D warnings
+cargo fmt --check
 ```
 
 ## Project Structure

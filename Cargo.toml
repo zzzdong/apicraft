@@ -2,13 +2,14 @@
 name = "apicraft"
 version = "0.0.1"
 edition = "2024"
+rust-version = "1.88"
 description = "A modern HTTP client for API testing and debugging, built on Rune, anomaly-rune-ui, tokio and hyper."
 authors = ["zzzdong <kuwater@163.com>"]
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/zzzdong/apicraft"
-keywords = ["http", "client", "api", "testing", "debugging", "rune", "gui"]
-categories = ["development-tools::http-client", "gui"]
+keywords = ["http", "client", "api", "testing", "rune"]
+categories = ["development-tools", "web-programming::http-client", "gui"]
 
 [dependencies]
 anomaly-rune-ui = { git = "https://github.com/anomalyco/anomaly-rune-ui", rev = "c173ff532bf40f114d5deabdd90ddb261b7c2934" }

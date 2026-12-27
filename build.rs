@@ -1,16 +1,26 @@
-// Build script: embed Windows application icon resource into the exe
+// Build script: embed Windows application icon and version resource into the exe.
 fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+
     if std::env::var("CARGO_CFG_WINDOWS").is_ok() {
         let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
-        let ico_path = format!("{}\\assets\\icons\\api-launch.ico", manifest_dir);
+        let out_dir = std::env::var("OUT_DIR").unwrap();
+        let ico_path = format!("{}/assets/icons/api-launch.ico", manifest_dir).replace('\\', "/");
 
-        // 生成带绝对路径的 .rc 文件，避免相对路径解析问题
+        let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_default();
+        let mut quad = [0u16; 4];
+        for (slot, part) in quad.iter_mut().zip(version.split('.')) {
+            *slot = part.parse().unwrap_or(0);
+        }
+        let numeric_version = format!("{},{},{},{}", quad[0], quad[1], quad[2], quad[3]);
+
+        // 生成带绝对路径的 .rc 到 OUT_DIR，避免污染源码目录
         let rc_content = format!(
             r#"IDI_APPICON ICON "{}"
 
 1 VERSIONINFO
-FILEVERSION 0,0,1,0
-PRODUCTVERSION 0,0,1,0
+FILEVERSION {numeric_version}
+PRODUCTVERSION {numeric_version}
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -23,12 +33,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "zzzdong"
             VALUE "FileDescription", "APICraft - A modern HTTP client for API testing"
-            VALUE "FileVersion", "0.0.1"
+            VALUE "FileVersion", "{version}"
             VALUE "InternalName", "apicraft"
             VALUE "LegalCopyright", "Copyright (c) 2026 zzzdong <kuwater@163.com>"
             VALUE "OriginalFilename", "apicraft.exe"
             VALUE "ProductName", "APICraft"
-            VALUE "ProductVersion", "0.0.1"
+            VALUE "ProductVersion", "{version}"
         END
     END
     BLOCK "VarFileInfo"
@@ -40,11 +50,12 @@ END
             ico_path
         );
 
-        let rc_path = format!("{}\\resources\\app.rc", manifest_dir);
-        std::fs::create_dir_all(format!("{}\\resources", manifest_dir)).unwrap();
+        let rc_path = format!("{}\\apicraft.rc", out_dir);
         std::fs::write(&rc_path, &rc_content).unwrap();
 
-        let _ = embed_resource::compile(&rc_path, embed_resource::NONE);
+        embed_resource::compile(&rc_path, embed_resource::NONE)
+            .manifest_required()
+            .expect("embed Windows icon and version resource");
         println!("cargo:rerun-if-changed=assets/icons/api-launch.ico");
     }
 }
