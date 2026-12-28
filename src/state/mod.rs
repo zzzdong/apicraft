@@ -72,14 +72,21 @@ pub enum Dialog {
         id: u64,
         name: TextEdit,
     },
+    SaveAsRequest {
+        source_id: u64,
+        name: TextEdit,
+    },
     Environment {
         editing_id: Option<u64>,
         name: TextEdit,
         vars: Vec<EnvVarRow>,
     },
     Settings(Box<SettingsDraft>),
-    Curl {
-        input: TextEdit,
+    Import {
+        source: ImportSource,
+        curl: Box<TextEdit>,
+        postman: Box<TextEdit>,
+        openapi: Box<TextEdit>,
         error: Option<String>,
     },
     Message {
@@ -116,6 +123,7 @@ pub struct PostmanState {
     pub workspace_picker: PickerState,
     pub environment_picker: PickerState,
     pub context_menu: MenuState,
+    pub context_kind: ContextKind,
     pub context_target: Option<u64>,
     pub context_point: Option<[f32; 2]>,
     pub sidebar_open: bool,
@@ -147,6 +155,23 @@ pub struct PostmanState {
     pub runner_running: bool,
     pub runner_summary: Option<crate::runner::RunSummary>,
     pub(crate) runner_cancel: Option<tokio_util::sync::CancellationToken>,
+}
+
+/// Active source tab in the unified Import dialog.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ImportSource {
+    #[default]
+    Curl,
+    Postman,
+    OpenApi,
+}
+
+/// Which command set a right-click context menu offers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ContextKind {
+    #[default]
+    Tree,
+    RequestTab,
 }
 
 /// Response body panel tab selection.
@@ -211,6 +236,7 @@ impl Default for PostmanState {
             workspace_picker: PickerState::new(),
             environment_picker: PickerState::new(),
             context_menu: MenuState::new(),
+            context_kind: ContextKind::default(),
             context_target: None,
             context_point: None,
             sidebar_open: true,
@@ -676,7 +702,19 @@ impl PostmanState {
     }
 
     pub fn open_context_menu(&mut self, id: u64, x: f32, y: f32, entries: &[MenuEntry]) {
+        self.open_context_menu_as(ContextKind::Tree, id, x, y, entries);
+    }
+
+    pub fn open_context_menu_as(
+        &mut self,
+        kind: ContextKind,
+        id: u64,
+        x: f32,
+        y: f32,
+        entries: &[MenuEntry],
+    ) {
         self.selected_node = Some(id);
+        self.context_kind = kind;
         self.context_target = Some(id);
         self.context_point = Some([x, y]);
         self.context_menu.open(entries);
@@ -684,6 +722,7 @@ impl PostmanState {
 
     pub fn close_context_menu(&mut self) {
         self.context_menu.close();
+        self.context_kind = ContextKind::default();
         self.context_target = None;
         self.context_point = None;
     }
@@ -777,6 +816,17 @@ impl PostmanState {
         });
     }
 
+    pub fn open_save_as_dialog(&mut self, id: u64) {
+        let Some(name) = find_node(&self.active_workspace().tree, id).map(|node| node.name())
+        else {
+            return;
+        };
+        self.dialog = Some(Dialog::SaveAsRequest {
+            source_id: id,
+            name: TextEdit::new(format!("{name} copy")),
+        });
+    }
+
     pub fn open_environment_dialog(&mut self, editing_id: Option<u64>) {
         let (name, vars) = editing_id
             .and_then(|id| {
@@ -825,6 +875,14 @@ impl PostmanState {
                     self.rename_node(id, name);
                 }
             }
+            Dialog::SaveAsRequest { source_id, name } => {
+                let name = name.text.trim().to_owned();
+                if !name.is_empty()
+                    && let Some(new_id) = self.clone_node(source_id)
+                {
+                    self.rename_node(new_id, name);
+                }
+            }
             Dialog::Environment {
                 editing_id,
                 name,
@@ -848,7 +906,7 @@ impl PostmanState {
                 }
             }
             Dialog::Settings(draft) => self.settings = draft.apply(),
-            Dialog::Curl { .. }
+            Dialog::Import { .. }
             | Dialog::Message { .. }
             | Dialog::History
             | Dialog::CodeGen { .. }
@@ -889,9 +947,12 @@ impl PostmanState {
         ))));
     }
 
-    pub fn open_curl_dialog(&mut self) {
-        self.dialog = Some(Dialog::Curl {
-            input: TextEdit::new(""),
+    pub fn open_import_dialog(&mut self) {
+        self.dialog = Some(Dialog::Import {
+            source: ImportSource::default(),
+            curl: Box::new(TextEdit::new("")),
+            postman: Box::new(TextEdit::new("")),
+            openapi: Box::new(TextEdit::new("")),
             error: None,
         });
     }
@@ -931,6 +992,7 @@ impl PostmanState {
         draft.active_tab = RequestTab::Headers;
     }
 
+    #[cfg(test)]
     pub fn generated_curl(&self) -> String {
         let Some(draft) = self.active_draft() else {
             return String::new();
@@ -940,27 +1002,33 @@ impl PostmanState {
         crate::curl::generate(&draft.to_spec(), &vars)
     }
 
-    pub fn apply_curl_command(&mut self, command: &str) -> Result<(), String> {
+    /// Imports a pasted cURL command as a new request in the active workspace and opens it.
+    pub fn import_curl_request(&mut self, command: &str) -> Result<u64, String> {
         let parsed = crate::curl::parse(command)?;
-        let Some(draft) = self.active_draft_mut() else {
-            return Err("No active request to import into.".to_owned());
+        let name = crate::curl::request_name(&parsed);
+        let spec = RequestSpec {
+            name: name.clone(),
+            method: parsed.method.unwrap_or_default(),
+            url: parsed.url,
+            headers: parsed.headers.into_iter().map(KvPair::from).collect(),
+            query_params: parsed.query_params.into_iter().map(KvPair::from).collect(),
+            body_type: parsed.body_type,
+            body: parsed.body,
+            ..RequestSpec::default()
         };
-        draft.url = TextEdit::new(parsed.url);
-        draft.set_headers(
-            &parsed
-                .headers
-                .iter()
-                .map(|(name, value)| (name.as_str(), value.as_str()))
-                .collect::<Vec<_>>(),
-        );
-        draft.query_params =
-            draft::ui_rows(parsed.query_params.into_iter().map(KvPair::from).collect());
-        draft.body_type = parsed.body_type;
-        draft.body = TextEdit::new(parsed.body);
-        if let Some(method) = parsed.method {
-            draft.method = method;
-        }
-        Ok(())
+        let id = self.take_id();
+        let waker = self.waker.clone();
+        let mut draft = RequestDraft::new(&name, waker.clone());
+        draft.apply_spec(spec, waker);
+        let parent = self.selected_folder_id();
+        let node = TreeNode::Request {
+            id,
+            name: draft.name.clone(),
+            draft: Box::new(draft),
+        };
+        let _ = insert_node(&mut self.active_workspace_mut().tree, parent, node);
+        self.open_request(id);
+        Ok(id)
     }
 
     pub fn environment_options(&self) -> Vec<PickerOption> {

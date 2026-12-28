@@ -111,8 +111,8 @@ const SCENES: &[Scene] = &[
     ("settings-dialog", |s| {
         s.open_settings_dialog();
     }),
-    ("curl-dialog", |s| {
-        s.open_curl_dialog();
+    ("import-dialog", |s| {
+        s.open_import_dialog();
     }),
     ("streamed-response", |s| {
         let size = 3 * 1024 * 1024;

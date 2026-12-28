@@ -4,12 +4,12 @@ use anomaly_rune_ui::{
     Button, ButtonSize, ButtonTone, Callout, ModalPanel, ModalSheet, ModalWidth, Paint, Picker,
     PickerStyle, ScrimBounds, SettingsRow,
 };
-use rune::{El, TextEdit, Tx, col, row, text};
-use rune_kit::{IconButtonVariant, TextArea, TextInput};
+use rune::{Color, El, FileDialogOptions, ScrollSpec, TextEdit, Tx, col, el, row, text};
+use rune_kit::{CodeView, IconButtonVariant, TextArea, TextInput};
 use rune_theme_opencode::icons;
 
-use crate::state::{Dialog, EnvVarRow, PostmanState, ProxyMode, SettingsDraft};
-use crate::ui::icon_btn;
+use crate::state::{Dialog, EnvVarRow, ImportSource, PostmanState, ProxyMode, SettingsDraft};
+use crate::ui::{hairline, icon_btn};
 
 pub(crate) fn dialog_name_input(
     edit: &TextEdit,
@@ -293,85 +293,298 @@ fn settings_panel(draft: &SettingsDraft, cancel: El, p: Paint, layer: &mut Vec<E
         .build(p)
 }
 
-fn curl_panel(input: &TextEdit, error: Option<&str>, generated: &str, cancel: El, p: Paint) -> El {
-    let input_area = TextArea::new(input)
-        .rows(5)
-        .width(None)
-        .label("Paste cURL command")
-        .placeholder("curl -X POST 'http://127.0.0.1:8787/echo' -H 'Accept: text/plain' -d 'hello'")
-        .on_edit(|s: &mut PostmanState| match &mut s.dialog {
-            Some(Dialog::Curl { input, .. }) => input,
-            _ => unreachable!("cURL dialog is open"),
-        })
-        .build(p.k)
-        .key("curl-input");
-    let generated_area = TextArea::new(&TextEdit::new(generated))
-        .rows(4)
-        .width(None)
-        .read_only(true)
-        .label("Generated from active request")
-        .build(p.k)
-        .key("curl-output");
-    let mut body = col()
-        .key("curl-body")
-        .w_full()
-        .gap(8.0)
+fn import_tab(
+    key: &'static str,
+    label: &'static str,
+    source: ImportSource,
+    active: ImportSource,
+    p: Paint,
+) -> El {
+    let is_active = active == source;
+    let item = col()
+        .key(key)
+        .px(10.0)
+        .pt(4.0)
+        .pb(6.0)
+        .gap(0.0)
+        .radius(p.m.radii.sm)
+        .continuous_corners()
         .child(
-            text("Paste cURL command")
-                .key("curl-input-label")
-                .font(p.meta())
-                .color(p.muted()),
+            text(label)
+                .key("label")
+                .font(if is_active { p.strong() } else { p.row_title() })
+                .color(if is_active { p.text() } else { p.muted() }),
         )
-        .child(input_area);
+        .child(
+            el().key("underline")
+                .mt(4.0)
+                .w_full()
+                .h(2.0)
+                .radius(1.0)
+                .fill(if is_active {
+                    p.k.c.text_accent
+                } else {
+                    Color::WHITE.alpha(0.0)
+                })
+                .a11y_hidden(),
+        );
+    p.k.interactive(item)
+        .role("tab")
+        .label(label)
+        .checked(is_active)
+        .focusable(true)
+        .focus_ring(2.0, 2.0, p.k.c.border_focus)
+        .on_press(move |s: &mut PostmanState| {
+            if let Some(Dialog::Import {
+                source: current,
+                error,
+                ..
+            }) = &mut s.dialog
+            {
+                *current = source;
+                *error = None;
+            }
+        })
+}
+
+/// A "Choose file…" button that loads the selected file into the active import text area.
+fn import_file_button(
+    key: &'static str,
+    title: &'static str,
+    filter_name: &'static str,
+    extensions: &'static [&'static str],
+    target: fn(&mut Dialog) -> &mut Box<TextEdit>,
+    p: Paint,
+) -> El {
+    Button::new("Choose file…")
+        .key(key)
+        .on_press(move |_s: &mut PostmanState, tx: &mut Tx| {
+            let options = FileDialogOptions {
+                title: title.to_owned(),
+                ..FileDialogOptions::default()
+            }
+            .filter(filter_name, extensions);
+            tx.open_file(options, move |s: &mut PostmanState, result, tx| {
+                let outcome = result
+                    .map_err(|err| err.to_string())
+                    .and_then(|chosen| chosen.ok_or_else(|| "No file selected".to_owned()))
+                    .and_then(|path| {
+                        std::fs::read_to_string(&path)
+                            .map_err(|err| format!("Read '{}': {err}", path.display()))
+                    });
+                match outcome {
+                    Ok(contents) => {
+                        if let Some(dialog) = &mut s.dialog {
+                            **target(dialog) = TextEdit::new(contents);
+                            if let Dialog::Import { error, .. } = dialog {
+                                *error = None;
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(Dialog::Import { error, .. }) = &mut s.dialog {
+                            *error = Some(err);
+                        }
+                    }
+                }
+                tx.instant();
+            });
+        })
+        .build(p)
+}
+
+fn import_panel(
+    source: ImportSource,
+    curl: &TextEdit,
+    postman: &TextEdit,
+    openapi: &TextEdit,
+    error: Option<&str>,
+    cancel: El,
+    p: Paint,
+) -> El {
+    let tabs = row()
+        .key("import-tabs")
+        .gap(4.0)
+        .items_center()
+        .child(import_tab(
+            "import-tab-curl",
+            "Paste cURL",
+            ImportSource::Curl,
+            source,
+            p,
+        ))
+        .child(import_tab(
+            "import-tab-postman",
+            "Postman",
+            ImportSource::Postman,
+            source,
+            p,
+        ))
+        .child(import_tab(
+            "import-tab-openapi",
+            "OpenAPI",
+            ImportSource::OpenApi,
+            source,
+            p,
+        ));
+    let mut body = col()
+        .key("import-body")
+        .w_full()
+        .gap(10.0)
+        .child(tabs)
+        .child(hairline(p, "import-tabs-divider"));
+
+    match source {
+        ImportSource::Curl => {
+            let input = TextArea::new(curl)
+                .rows(5)
+                .width(None)
+                .label("Paste cURL command")
+                .placeholder(
+                    "curl -X POST 'http://127.0.0.1:8787/echo' -H 'Accept: text/plain' -d 'hello'",
+                )
+                .on_edit(|s: &mut PostmanState| match &mut s.dialog {
+                    Some(Dialog::Import { curl, .. }) => curl,
+                    _ => unreachable!("import dialog is open"),
+                })
+                .build(p.k)
+                .key("import-curl-input");
+            body = body
+                .child(
+                    text("Paste a cURL command to add it as a new request.")
+                        .key("import-curl-hint")
+                        .font(p.description())
+                        .color(p.muted()),
+                )
+                .child(input);
+        }
+        ImportSource::Postman => {
+            let choose = import_file_button(
+                "import-postman-file",
+                "Import Postman Collection",
+                "Postman Collection",
+                &["json"],
+                |dialog| match dialog {
+                    Dialog::Import { postman, .. } => postman,
+                    _ => unreachable!("import dialog is open"),
+                },
+                p,
+            );
+            let header = row()
+                .key("import-postman-header")
+                .w_full()
+                .items_center()
+                .justify_between()
+                .child(
+                    text("Postman Collection v2.1")
+                        .key("import-postman-label")
+                        .font(p.meta())
+                        .color(p.muted()),
+                )
+                .child(choose);
+            let input = TextArea::new(postman)
+                .rows(6)
+                .width(None)
+                .label("Paste collection JSON")
+                .placeholder("{ \"info\": { \"name\": \"My API\" }, \"item\": [...] }")
+                .on_edit(|s: &mut PostmanState| match &mut s.dialog {
+                    Some(Dialog::Import { postman, .. }) => postman,
+                    _ => unreachable!("import dialog is open"),
+                })
+                .build(p.k)
+                .key("import-postman-input");
+            body = body.child(header).child(input);
+        }
+        ImportSource::OpenApi => {
+            let choose = import_file_button(
+                "import-openapi-file",
+                "Import OpenAPI / Swagger",
+                "OpenAPI / Swagger",
+                &["json", "yaml", "yml"],
+                |dialog| match dialog {
+                    Dialog::Import { openapi, .. } => openapi,
+                    _ => unreachable!("import dialog is open"),
+                },
+                p,
+            );
+            let header = row()
+                .key("import-openapi-header")
+                .w_full()
+                .items_center()
+                .justify_between()
+                .child(
+                    text("OpenAPI 3.x / Swagger 2.0")
+                        .key("import-openapi-label")
+                        .font(p.meta())
+                        .color(p.muted()),
+                )
+                .child(choose);
+            let input = TextArea::new(openapi)
+                .rows(6)
+                .width(None)
+                .label("Paste OpenAPI JSON or YAML")
+                .placeholder("openapi: 3.0.0\ninfo:\n  title: My API\npaths: ...")
+                .on_edit(|s: &mut PostmanState| match &mut s.dialog {
+                    Some(Dialog::Import { openapi, .. }) => openapi,
+                    _ => unreachable!("import dialog is open"),
+                })
+                .build(p.k)
+                .key("import-openapi-input");
+            body = body.child(header).child(input);
+        }
+    }
+
     if let Some(error) = error {
         body = body.child(
-            Callout::danger("curl-error", "Import failed")
+            Callout::danger("import-error", "Import failed")
                 .description(error.to_owned())
                 .build(p),
         );
     }
-    body = body
-        .child(
-            text("Generated from active request")
-                .key("curl-output-label")
-                .font(p.meta())
-                .color(p.muted()),
-        )
-        .child(generated_area);
 
     let import = Button::new("Import")
         .tone(ButtonTone::Primary)
-        .key("curl-import")
+        .key("import-submit")
         .on_press(|s: &mut PostmanState, tx: &mut Tx| {
-            let command = match &s.dialog {
-                Some(Dialog::Curl { input, .. }) => input.text.clone(),
+            let (source, curl, postman, openapi) = match &s.dialog {
+                Some(Dialog::Import {
+                    source,
+                    curl,
+                    postman,
+                    openapi,
+                    ..
+                }) => (
+                    *source,
+                    curl.text.clone(),
+                    postman.text.clone(),
+                    openapi.text.clone(),
+                ),
                 _ => return,
             };
-            match s.apply_curl_command(&command) {
-                Ok(()) => {
-                    s.dialog = None;
-                    tx.instant();
+            let outcome = match source {
+                ImportSource::Curl => s.import_curl_request(&curl).map(|_| ()),
+                ImportSource::Postman => {
+                    crate::postman::import_postman_text(s, &postman).map(|_| ())
                 }
+                ImportSource::OpenApi => {
+                    crate::openapi::import_openapi_text(s, &openapi).map(|_| ())
+                }
+            };
+            match outcome {
+                Ok(()) => s.dialog = None,
                 Err(err) => {
-                    if let Some(Dialog::Curl { error, .. }) = &mut s.dialog {
+                    if let Some(Dialog::Import { error, .. }) = &mut s.dialog {
                         *error = Some(err);
                     }
-                    tx.instant();
                 }
             }
+            tx.instant();
         })
         .build(p);
-    let copy = Button::new("Copy generated")
-        .key("curl-copy")
-        .on_press(|s: &mut PostmanState, tx: &mut Tx| {
-            let command = s.generated_curl();
-            tx.copy(command);
-        })
-        .build(p);
-    ModalPanel::new("curl-dialog", "Import / Export cURL", ModalWidth::Wide)
+
+    ModalPanel::new("import-dialog", "Import", ModalWidth::Wide)
         .body(body)
         .button(cancel)
-        .button(copy)
         .button(import)
         .build(p)
 }
@@ -413,24 +626,36 @@ fn history_panel(s: &PostmanState, p: Paint) -> El {
 }
 
 fn codegen_panel(target: crate::codegen::CodeGenTarget, code: &str, p: Paint) -> El {
-    let output = TextArea::new(&TextEdit::new(code))
-        .rows(16)
-        .width(None)
-        .read_only(true)
+    let output = CodeView::new(code)
+        .language(target.highlight_lang())
+        .wrap(true)
+        .internal_scroll(false)
+        .padding(12.0, 6.0)
+        .key("codegen-output")
         .label(format!("Generated code ({})", target.label()))
-        .build(p.k)
-        .key("codegen-output");
+        .build(p.k);
+    let viewport = col()
+        .key("codegen-viewport")
+        .w_full()
+        .h(360.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(output);
+    let output_area = rune_kit::scroll_bar(p.k, "codegen-area", "codegen-viewport", viewport)
+        .w_full()
+        .h(360.0);
     let body = col()
         .key("codegen-body")
         .w_full()
         .gap(8.0)
         .child(
-            text("Switch the target language with the picker in the top bar, then generate again.")
+            text("Choose a target with the picker in the top bar, then press the code button next to Send.")
                 .key("codegen-hint")
                 .font(p.description())
                 .color(p.muted()),
         )
-        .child(output);
+        .child(output_area);
     let code_owned = code.to_owned();
     let copy = Button::new("Copy code")
         .tone(ButtonTone::Primary)
@@ -799,6 +1024,22 @@ pub(crate) fn dialog_overlay(s: &PostmanState, p: Paint, layer: &mut Vec<El>) {
                 .button(save)
                 .build(p)
         }
+        Dialog::SaveAsRequest { name, .. } => {
+            let input = dialog_name_input(
+                name,
+                |s| match &mut s.dialog {
+                    Some(Dialog::SaveAsRequest { name, .. }) => name,
+                    _ => unreachable!("save-as dialog is open"),
+                },
+                "dialog-name",
+                p,
+            );
+            ModalPanel::new("save-as-dialog", "Save request as", ModalWidth::Medium)
+                .body(input)
+                .button(cancel)
+                .button(save)
+                .build(p)
+        }
         Dialog::Environment {
             editing_id,
             name,
@@ -930,10 +1171,13 @@ pub(crate) fn dialog_overlay(s: &PostmanState, p: Paint, layer: &mut Vec<El>) {
             panel.build(p)
         }
         Dialog::Settings(draft) => settings_panel(draft, cancel, p, layer),
-        Dialog::Curl { input, error } => {
-            let generated = s.generated_curl();
-            curl_panel(input, error.as_deref(), &generated, cancel, p)
-        }
+        Dialog::Import {
+            source,
+            curl,
+            postman,
+            openapi,
+            error,
+        } => import_panel(*source, curl, postman, openapi, error.as_deref(), cancel, p),
         Dialog::Message { title, body } => {
             ModalPanel::new("message-dialog", title.clone(), ModalWidth::Medium)
                 .body(

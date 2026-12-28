@@ -1,6 +1,7 @@
 //! APICraft: a Postman/Hoppscotch-style HTTP client built on Rune, anomaly-rune-ui, tokio and hyper.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod app;
 mod codegen;

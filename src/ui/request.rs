@@ -9,7 +9,8 @@ use rune_kit::{CodeEditor, IconButtonVariant, TextArea, TextInput};
 use rune_theme_opencode::icons;
 
 use crate::state::{
-    ApiKeyLocation, AuthType, BodyType, HeaderRow, MethodChoice, PostmanState, RequestTab,
+    ApiKeyLocation, AuthType, BodyType, ContextKind, Dialog, HeaderRow, MethodChoice, PostmanState,
+    RequestTab,
 };
 use crate::ui::{REQUEST_PANEL_H, hairline, icon_btn, method_color};
 use anomaly_rune_ui::PickerState;
@@ -57,7 +58,12 @@ pub(crate) fn request_tab_strip(s: &PostmanState, p: Paint) -> El {
                             .truncate(),
                     )
                     .child(close)
-                    .on_press(move |s: &mut PostmanState| s.open_request(id)),
+                    .on_press(move |s: &mut PostmanState| s.open_request(id))
+                    .on_secondary_press(move |s: &mut PostmanState, ev, tx| {
+                        let entries = crate::ui::context_menu::tab_entries();
+                        s.open_context_menu_as(ContextKind::RequestTab, id, ev.x, ev.y, &entries);
+                        tx.instant();
+                    }),
             )
         })
         .collect();
@@ -119,14 +125,19 @@ pub(crate) fn request_bar(s: &PostmanState, p: Paint, layer: &mut Vec<El>) -> El
         .build(p.k)
         .key("url");
 
-    let curl = icon_btn(
-        &icons::TERMINAL,
-        "Import / export cURL",
+    let generate = icon_btn(
+        &icons::CODE,
+        "Generate code for this request",
         IconButtonVariant::GhostMuted,
     )
-    .on_press(|s: &mut PostmanState| s.open_curl_dialog())
+    .on_press(|s: &mut PostmanState, tx: &mut Tx| {
+        let target = s.codegen_target;
+        let code = crate::codegen::generate_code(s, target);
+        s.dialog = Some(Dialog::CodeGen { target, code });
+        tx.instant();
+    })
     .build(p.k)
-    .key("open-curl");
+    .key("generate-code");
 
     let send = if draft.in_flight {
         Button::new("Cancel")
@@ -163,7 +174,7 @@ pub(crate) fn request_bar(s: &PostmanState, p: Paint, layer: &mut Vec<El>) -> El
                 .shrink()
                 .child(url),
         )
-        .child(curl)
+        .child(generate)
         .child(send);
     surface::apply(bar, p, SurfaceLevel::Card, p.m.radii.lg)
 }
@@ -174,7 +185,8 @@ struct KvPanelConfig {
     get_rows: fn(&mut PostmanState) -> &mut Vec<HeaderRow>,
     add_row: fn(&mut PostmanState),
     remove_row: fn(&mut PostmanState, usize),
-    show_add: bool,
+    add_key: &'static str,
+    add_help: &'static str,
     remove_help: &'static str,
 }
 
@@ -207,7 +219,12 @@ fn kv_panel(p: Paint, cfg: &KvPanelConfig, rows: &[HeaderRow]) -> El {
                 .color(p.muted())
                 .grow(1.0),
         )
-        .child(el().key(format!("{singular}-remove-spacer")).w(24.0));
+        .child(
+            icon_btn(&icons::PLUS, cfg.add_help, IconButtonVariant::GhostMuted)
+                .on_press(move |s: &mut PostmanState, _: &mut Tx| add_row(s))
+                .build(p.k)
+                .key(cfg.add_key),
+        );
 
     let rendered: Vec<El> = rows
         .iter()
@@ -279,28 +296,13 @@ fn kv_panel(p: Paint, cfg: &KvPanelConfig, rows: &[HeaderRow]) -> El {
     .grow(1.0)
     .min_h(0.0);
 
-    let mut panel = col()
+    let panel = col()
         .key(format!("{plural}-panel"))
         .w_full()
         .h(REQUEST_PANEL_H)
         .min_h(0.0)
         .child(labels)
         .child(list_area);
-    if cfg.show_add {
-        panel = panel.child(
-            row()
-                .key(format!("{plural}-add-row"))
-                .w_full()
-                .px(12.0)
-                .py(6.0)
-                .child(
-                    icon_btn(&icons::PLUS, "Add parameter", IconButtonVariant::GhostMuted)
-                        .on_press(move |s: &mut PostmanState, _: &mut Tx| add_row(s))
-                        .build(p.k)
-                        .key(format!("add-{singular}-row")),
-                ),
-        );
-    }
     surface::apply(panel, p, SurfaceLevel::Card, p.m.radii.lg)
 }
 
@@ -321,7 +323,8 @@ pub(crate) fn headers_panel(s: &PostmanState, p: Paint) -> El {
                     draft.remove_header(index);
                 }
             },
-            show_add: false,
+            add_key: "add-header",
+            add_help: "Add header",
             remove_help: "Remove header",
         },
         &s.active_draft().expect("active request draft").headers,
@@ -346,7 +349,8 @@ pub(crate) fn params_panel(s: &PostmanState, p: Paint) -> El {
                     draft.remove_query_param(index);
                 }
             },
-            show_add: true,
+            add_key: "add-param-row",
+            add_help: "Add parameter",
             remove_help: "Remove parameter",
         },
         &s.active_draft().expect("active request draft").query_params,
@@ -1061,14 +1065,7 @@ pub(crate) fn request_tabs(s: &PostmanState, p: Paint) -> El {
         .items_center()
         .children(tabs);
     let trailing = match active {
-        RequestTab::Headers => icon_btn(&icons::PLUS, "Add header", IconButtonVariant::GhostMuted)
-            .on_press(|s: &mut PostmanState, _: &mut Tx| {
-                if let Some(draft) = s.active_draft_mut() {
-                    draft.add_header();
-                }
-            })
-            .build(p.k)
-            .key("add-header"),
+        RequestTab::Headers => caption(p, "Key · Value"),
         RequestTab::Params => icon_btn(
             &icons::ARROW_LEFT,
             "Import query parameters from URL",

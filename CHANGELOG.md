@@ -4,6 +4,26 @@ All notable changes to APICraft will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.1.0] - 2026-12-28
+
+### Added
+- **Unified Import dialog** (`open-import` in the sidebar, code button area in the request bar): paste a cURL command to create and open a new request, paste or choose a Postman Collection v2.1 JSON file, or paste/choose an OpenAPI 3.x / Swagger 2.0 JSON/YAML document
+- **Open request tab context menu**: `Save` (flush the workspace to disk immediately), `Save as…` (name dialog that clones the request as a new collection item), `Close tab`, `Close other tabs`, `Close all tabs` and `Duplicate tab`
+- **Seven new code generation targets**: Ruby (Net::HTTP), PHP (cURL), Dart (http), Kotlin (HttpURLConnection), Swift (URLSession), C (libcurl) and Raw HTTP/1.1 message — 15 targets in total, now rendered in a syntax-highlighted scrollable code view
+
+### Changed
+- Sidebar tabs (Collection / History / Environment) now use the same accent-underline style as the request editor sub-tabs
+- The request bar icon next to Send now generates code; import lives in the sidebar collection toolbar, with duplicate app-bar code generation removed
+- Add-row buttons in Headers, Params, Body (form) and Variables now all sit in the top-right toolbar of their panel
+- Windows builds use the GUI subsystem (`windows_subsystem = "windows"`), so no extra console window appears
+- Updated `README.md` and `docs/ROADMAP.md` for the expanded import and codegen features
+
+### Technical notes
+- 143 unit and headless UI tests
+- MSRV: Rust 1.88 (edition 2024)
+
+[0.1.0]: https://github.com/zzzdong/apicraft/releases/tag/v0.1.0
+
 ## [0.0.1] - 2026-12-27
 
 ### Added

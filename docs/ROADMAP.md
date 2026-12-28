@@ -64,7 +64,7 @@ Implemented and covered by the headless test suite (134 tests):
 | OpenAPI import | `$ref`, examples, security, servers | `$ref`, schema examples, security, servers → env, tags | P1 done |
 | Response viewing | Image preview, binary hex view, response search, saved examples | Text formats + test results | P0 |
 | Scripting API | Full `pm.*` API (env/variables/request/response/test/expect) | `setHeader`/`setQuery`/`getEnv`, `pm.assert`, response variables | P1 |
-| Code generation | 15+ languages/frameworks, editable output | 8 languages in a dialog | P1 |
+| Code generation | 15+ languages/frameworks, editable output | 15 targets in a dialog | P1 done |
 | Environments | Multiple envs/globs, secrets, dynamic vars, edit from sidebar | Per-workspace envs, edit/delete, dynamic vars | P0 done |
 | Cookies | Manager, persisted, import/export | Manager, persisted | P1 |
 | History | Persisted, searchable, replay | Persisted, searchable, replay, per-entry delete | P1 done |
@@ -104,7 +104,7 @@ sidebar search, history search + delete, cooperative runner cancellation.
 
 ### M4 — Interop & protocols
 
-1. Codegen expansion: Ruby, PHP, Dart, Kotlin, Swift, C (libcurl), raw HTTP message.
+1. Codegen expansion: Ruby, PHP, Dart, Kotlin, Swift, C (libcurl), raw HTTP message (done).
 2. Collection import: Insomnia export, HAR import, Postman environment export/import.
 3. Workspace as git-friendly collection files (Bruno-style) alongside JSON auto-save.
 4. WebSocket / Server-Sent Events client tab, GraphQL request mode.

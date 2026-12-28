@@ -1,6 +1,6 @@
 [package]
 name = "apicraft"
-version = "0.0.1"
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 description = "A modern HTTP client for API testing and debugging, built on Rune, anomaly-rune-ui, tokio and hyper."

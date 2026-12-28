@@ -5,7 +5,7 @@ use rune::{El, Tx, col, el, icon, row, text};
 use rune_kit::IconButtonVariant;
 use rune_theme_opencode::icons;
 
-use crate::codegen::{CodeGenTarget, generate_code};
+use crate::codegen::CodeGenTarget;
 use crate::state::{Dialog, PostmanState};
 use crate::ui::{hairline, icon_btn, pickers::environment_picker};
 
@@ -98,17 +98,6 @@ pub(crate) fn app_bar(s: &PostmanState, p: Paint, layer: &mut Vec<El>) -> El {
                     .on_press(|s: &mut PostmanState| s.open_settings_dialog())
                     .build(p.k)
                     .key("open-settings"),
-                )
-                .child(
-                    icon_btn(&icons::CODE, "Generate code", IconButtonVariant::GhostMuted)
-                        .on_press(|s: &mut PostmanState, tx: &mut Tx| {
-                            let target = s.codegen_target;
-                            let code = generate_code(s, target);
-                            s.dialog = Some(Dialog::CodeGen { target, code });
-                            tx.instant();
-                        })
-                        .build(p.k)
-                        .key("generate-code"),
                 ),
         )
         .child(hairline(p, "appbar-hairline"))

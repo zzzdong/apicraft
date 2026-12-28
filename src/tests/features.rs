@@ -99,37 +99,43 @@ fn settings_dialog_configures_proxy_and_ssl_verification() {
 }
 
 #[test]
-fn curl_dialog_imports_and_generates_commands() {
+fn import_dialog_pastes_curl_as_new_request_and_postman_json() {
     let mut rt = runtime();
+    let initial_tabs = rt.state.open_tabs.clone();
     assert!(
-        rt.find("open-curl").is_some(),
-        "cURL icon button is laid out"
+        rt.find("open-import").is_some(),
+        "import button is laid out in the sidebar"
     );
-    rt.click("open-curl");
+    rt.click("open-import");
     rt.frame(0.0);
-    assert!(rt.find("curl-dialog").is_some());
-    assert!(rt.find("curl-input").is_some());
-    let generated = rt
-        .elements()
-        .into_iter()
-        .find(|element| element.key.as_deref() == Some("curl-output"))
-        .expect("generated cURL output");
-    let _ = generated;
+    assert!(rt.find("import-dialog").is_some());
+    assert!(rt.find("import-curl-input").is_some());
+    assert!(rt.find("import-tab-curl").is_some());
+    assert!(rt.find("import-tab-postman").is_some());
+    assert!(rt.find("import-tab-openapi").is_some());
+    assert!(rt.find("import-openapi").is_none());
 
     rt.update(|s, _| {
-        s.dialog = Some(Dialog::Curl {
-            input: TextEdit::new(
+        s.dialog = Some(Dialog::Import {
+            source: ImportSource::Curl,
+            curl: Box::new(TextEdit::new(
                 "curl -X POST 'http://127.0.0.1:8787/imported' -H 'X-From: curl' -d 'hello=curl'",
-            ),
+            )),
+            postman: Box::new(TextEdit::new("")),
+            openapi: Box::new(TextEdit::new("")),
             error: None,
         });
     });
     rt.frame(0.0);
-    rt.click("curl-import");
+    rt.click("import-submit");
     rt.frame(0.0);
 
     assert!(rt.state.dialog.is_none());
+    assert_eq!(rt.state.open_tabs.len(), initial_tabs.len() + 1);
+    let imported_id = rt.state.active_request_id;
+    assert!(!initial_tabs.contains(&imported_id));
     let draft = rt.state.active_draft().unwrap();
+    assert_eq!(draft.name, "POST imported");
     assert_eq!(draft.method, crate::state::MethodChoice::Post);
     assert_eq!(draft.url.text, "http://127.0.0.1:8787/imported");
     assert_eq!(draft.headers[0].name.text, "X-From");
@@ -138,6 +144,93 @@ fn curl_dialog_imports_and_generates_commands() {
     let generated = rt.state.generated_curl();
     assert!(generated.contains("--data-raw 'hello=curl'"), "{generated}");
     assert!(generated.contains("'http://127.0.0.1:8787/imported'"));
+
+    // The sidebar import button opens the same dialog, switched to Postman JSON.
+    rt.click("open-import");
+    rt.frame(0.0);
+    assert!(rt.find("import-dialog").is_some());
+    rt.click("import-tab-postman");
+    rt.frame(0.0);
+    assert!(rt.find("import-postman-input").is_some());
+    assert!(rt.find("import-postman-file").is_some());
+
+    // Invalid input stays in the dialog with an error callout.
+    rt.update(|s, _| {
+        if let Some(Dialog::Import { postman, .. }) = &mut s.dialog {
+            **postman = TextEdit::new("not json");
+        }
+    });
+    rt.click("import-submit");
+    rt.frame(0.0);
+    assert!(rt.find("import-error").is_some());
+    assert!(rt.state.dialog.is_some());
+
+    // Pasting a Postman Collection v2.1 JSON imports its requests under a new folder.
+    rt.update(|s, _| {
+        if let Some(Dialog::Import { postman, .. }) = &mut s.dialog {
+            **postman = TextEdit::new(
+                r#"{"info":{"name":"Pasted API"},"item":[{"name":"Ping","request":{"method":"GET","url":"https://example.com/ping"}}]}"#,
+            );
+        }
+    });
+    rt.click("import-submit");
+    rt.frame(0.0);
+    assert!(rt.state.dialog.is_none());
+    assert!(
+        rt.state
+            .active_workspace()
+            .tree
+            .iter()
+            .any(|node| node.name() == "Pasted API"),
+        "Postman collection folder was created"
+    );
+
+    // OpenAPI tab supports pasting JSON/YAML or choosing a file.
+    rt.click("open-import");
+    rt.frame(0.0);
+    rt.click("import-tab-openapi");
+    rt.frame(0.0);
+    assert!(rt.find("import-openapi-input").is_some());
+    assert!(rt.find("import-openapi-file").is_some());
+    rt.update(|s, _| {
+        if let Some(Dialog::Import { openapi, .. }) = &mut s.dialog {
+            **openapi = TextEdit::new(
+                r#"{"openapi":"3.0.0","info":{"title":"Spec API","version":"1.0"},"paths":{"/ping":{"get":{"operationId":"ping"}}}}"#,
+            );
+        }
+    });
+    rt.click("import-submit");
+    rt.frame(0.0);
+    assert!(rt.state.dialog.is_none());
+    assert!(
+        rt.state
+            .active_workspace()
+            .tree
+            .iter()
+            .any(|node| node.name() == "Spec API"),
+        "OpenAPI folder was created"
+    );
+}
+
+#[test]
+fn request_bar_code_generation_button_sits_next_to_send() {
+    let mut rt = runtime();
+    let elements = rt.elements();
+    let find = |key: &str| elements.iter().find(|e| e.key.as_deref() == Some(key));
+    let bar = find("request-bar").expect("request bar").rect;
+    let generate = find("generate-code").expect("generate code button").rect;
+    let send = find("send").expect("send button").rect;
+    assert!(
+        generate[0] >= bar[0] && generate[0] + generate[2] <= bar[0] + bar[2],
+        "generate button stays inside the request bar"
+    );
+    assert!(
+        generate[0] < send[0],
+        "generate button sits immediately before Send"
+    );
+    rt.click("generate-code");
+    rt.frame(0.0);
+    assert!(rt.find("codegen-dialog").is_some());
 }
 
 #[test]
@@ -148,7 +241,8 @@ fn workspace_import_export_buttons_are_exposed_with_tooltips() {
         "import-workspace",
         "export-workspace",
         "open-settings",
-        "open-curl",
+        "open-import",
+        "generate-code",
     ] {
         let element = elements
             .iter()

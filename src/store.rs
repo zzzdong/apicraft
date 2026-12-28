@@ -593,6 +593,22 @@ impl PostmanState {
         write_json(path, &self.snapshot())
     }
 
+    /// Saves the current state immediately, bypassing the auto-save debounce.
+    /// Returns `true` when a write occurred.
+    pub fn save_now(&mut self) -> Result<bool, String> {
+        let Some(dir) = self.data_dir.clone() else {
+            return Ok(false);
+        };
+        let serialized = serde_json::to_string(&self.snapshot()).map_err(|err| err.to_string())?;
+        if serialized == self.last_saved {
+            return Ok(false);
+        }
+        self.save_to_disk(&state_file(&dir))?;
+        self.last_saved = serialized;
+        self.storage_error = None;
+        Ok(true)
+    }
+
     /// Debounced auto-save called from the app poll loop.
     pub fn maybe_auto_save(&mut self, now: f64) {
         let Some(dir) = self.data_dir.clone() else {

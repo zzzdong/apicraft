@@ -500,11 +500,9 @@ pub fn import_parsed_postman(s: &mut PostmanState, parsed: ParsedPostman) -> (u6
     (folder_id, display_name)
 }
 
-/// Import a Postman Collection from a file path.
-pub fn import_postman_file(s: &mut PostmanState, path: &Path) -> Result<(u64, String), String> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|err| format!("Read Postman collection file '{path:?}': {err}"))?;
-    let parsed = parse_postman_collection(&text)?;
+/// Import a Postman Collection from a JSON string (pasted text or file contents).
+pub fn import_postman_text(s: &mut PostmanState, text: &str) -> Result<(u64, String), String> {
+    let parsed = parse_postman_collection(text)?;
     Ok(import_parsed_postman(s, parsed))
 }
 

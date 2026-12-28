@@ -11,8 +11,6 @@ use rune::{
 use rune_kit::{IconButtonVariant, TextInput};
 use rune_theme_opencode::icons;
 
-use crate::openapi;
-use crate::postman;
 use crate::state::{Dialog, DragItem, DragTarget, PostmanState, SidebarTab, TreeNode};
 use crate::ui::{hairline, icon_btn, method_color, pickers::workspace_picker};
 
@@ -340,58 +338,6 @@ fn import_workspace(_s: &mut PostmanState, tx: &mut Tx) {
     });
 }
 
-fn import_openapi(_s: &mut PostmanState, tx: &mut Tx) {
-    let options = FileDialogOptions {
-        title: "Import OpenAPI / Swagger".to_owned(),
-        ..FileDialogOptions::default()
-    }
-    .filter("OpenAPI / Swagger", &["json", "yaml", "yml"]);
-    tx.open_file(options, move |s: &mut PostmanState, result, tx| {
-        let outcome = map_file_result(result, |path| {
-            openapi::import_openapi_file(s, &path).map(|folder_id| {
-                let folder = s
-                    .active_workspace()
-                    .tree
-                    .iter()
-                    .find(|node| node.id() == folder_id)
-                    .map(|node| node.name().to_owned())
-                    .unwrap_or_else(|| "Imported from OpenAPI".to_owned());
-                (
-                    "OpenAPI imported".to_owned(),
-                    format!("Imported into folder '{folder}'."),
-                )
-            })
-        });
-        show_file_result(s, outcome, tx);
-    });
-}
-
-fn import_postman(_s: &mut PostmanState, tx: &mut Tx) {
-    let options = FileDialogOptions {
-        title: "Import Postman Collection".to_owned(),
-        ..FileDialogOptions::default()
-    }
-    .filter("Postman Collection", &["json"]);
-    tx.open_file(options, move |s: &mut PostmanState, result, tx| {
-        let outcome = map_file_result(result, |path| {
-            postman::import_postman_file(s, &path).map(|(folder_id, name)| {
-                let folder = s
-                    .active_workspace()
-                    .tree
-                    .iter()
-                    .find(|node| node.id() == folder_id)
-                    .map(|node| node.name().to_owned())
-                    .unwrap_or(name);
-                (
-                    "Postman collection imported".to_owned(),
-                    format!("Imported into folder '{folder}'."),
-                )
-            })
-        });
-        show_file_result(s, outcome, tx);
-    });
-}
-
 fn export_workspace(s: &mut PostmanState, tx: &mut Tx) {
     let json = match s.export_workspace_json() {
         Ok(json) => json,
@@ -516,26 +462,15 @@ fn tree_actions(s: &PostmanState, p: Paint) -> El {
         .child(
             icon_btn(
                 &icons::OPEN_FILE,
-                "Import OpenAPI / Swagger",
+                "Import cURL, Postman or OpenAPI",
                 IconButtonVariant::GhostMuted,
             )
             .on_press(|s: &mut PostmanState, tx: &mut Tx| {
-                import_openapi(s, tx);
+                s.open_import_dialog();
+                tx.instant();
             })
             .build(p.k)
-            .key("import-openapi"),
-        )
-        .child(
-            icon_btn(
-                &icons::OPEN_FILE,
-                "Import Postman Collection",
-                IconButtonVariant::GhostMuted,
-            )
-            .on_press(|s: &mut PostmanState, tx: &mut Tx| {
-                import_postman(s, tx);
-            })
-            .build(p.k)
-            .key("import-postman"),
+            .key("open-import"),
         )
         .child(el().key("tree-actions-spacer").grow(1.0))
         .child(
@@ -904,47 +839,63 @@ pub(crate) fn sidebar(s: &PostmanState, p: Paint, layer: &mut Vec<El>) -> El {
         .child(workspace_io(p))
         .child(hairline(p, "sidebar-top-divider"));
 
-    // Sidebar tab selector: Collection / History / Environment.
+    // Sidebar tab selector: Collection / History / Environment (underline tabs, matching the request editor).
     let tab_buttons: Vec<El> = SidebarTab::ALL
         .iter()
         .map(|tab| {
             let active = s.sidebar_tab == *tab;
-            let ink = if active { p.text() } else { p.muted() };
-            el().key(format!("sidebar-tab-{}", tab.key()))
-                .h(32.0)
+            let item = col()
+                .key(format!("sidebar-tab-{}", tab.key()))
                 .px(6.0)
-                .gap(6.0)
-                .center_y()
+                .pt(6.0)
+                .pb(7.0)
+                .gap(0.0)
                 .radius(p.m.radii.sm)
                 .continuous_corners()
-                .fill(if active {
-                    p.k.c.bg_accent.alpha(0.14)
-                } else {
-                    Color::WHITE.alpha(0.0)
-                })
                 .child(
                     text(tab.label())
                         .key(format!("sidebar-tab-label-{}", tab.key()))
                         .font(if active { p.strong() } else { p.row_title() })
-                        .color(ink),
+                        .color(if active { p.text() } else { p.muted() }),
                 )
+                .child(
+                    el().key(format!("sidebar-tab-underline-{}", tab.key()))
+                        .mt(5.0)
+                        .w_full()
+                        .h(2.0)
+                        .radius(1.0)
+                        .fill(if active {
+                            p.k.c.text_accent
+                        } else {
+                            Color::WHITE.alpha(0.0)
+                        })
+                        .a11y_hidden(),
+                );
+            p.k.interactive(item)
+                .role("tab")
+                .label(tab.label())
+                .checked(active)
+                .focusable(true)
+                .focus_ring(2.0, 2.0, p.k.c.border_focus)
                 .on_press(move |s: &mut PostmanState| {
                     s.sidebar_tab = *tab;
                 })
         })
         .collect();
 
-    let tab_row = row()
+    let tab_row = col()
         .key("sidebar-tab-row")
         .w_full()
-        .gap(4.0)
-        .px(12.0)
+        .gap(0.0)
         .child(
-            el().key("sidebar-tab-items")
+            row()
+                .key("sidebar-tab-items")
                 .w_full()
-                .gap(4.0)
+                .gap(2.0)
+                .px(12.0)
                 .children(tab_buttons),
-        );
+        )
+        .child(hairline(p, "sidebar-tabs-divider"));
 
     // Content area based on active tab.
     let content = match s.sidebar_tab {

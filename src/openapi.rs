@@ -7,8 +7,6 @@
 //! - security schemes mapped to `AuthSpec` (Basic, Bearer, API Key, Digest/OAuth placeholder)
 //! - first operation tag used to group requests into folders
 
-use std::path::Path;
-
 use serde_json::{Map, Value};
 
 use crate::state::{
@@ -765,11 +763,9 @@ fn request_node(
     }
 }
 
-/// Import an OpenAPI document from a file path (JSON or YAML).
-pub fn import_openapi_file(s: &mut PostmanState, path: &Path) -> Result<u64, String> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|err| format!("Read OpenAPI file '{path:?}': {err}"))?;
-    let parsed = parse_openapi(&text)?;
+/// Import an OpenAPI 3.x / Swagger 2.0 document from JSON or YAML text.
+pub fn import_openapi_text(s: &mut PostmanState, text: &str) -> Result<u64, String> {
+    let parsed = parse_openapi(text)?;
     Ok(import_openapi_parsed(s, parsed))
 }
 

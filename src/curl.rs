@@ -17,6 +17,18 @@ pub struct CurlRequest {
     pub body: String,
 }
 
+/// Derives a short display name for a parsed cURL command.
+pub fn request_name(cmd: &CurlRequest) -> String {
+    let url = cmd.url.trim();
+    let rest = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
+    let without_query = rest.split(['?', '#']).next().unwrap_or(rest);
+    let label = without_query
+        .split('/')
+        .rfind(|part| !part.is_empty())
+        .unwrap_or("Imported cURL");
+    format!("{} {label}", cmd.method.unwrap_or_default().label())
+}
+
 /// Parses a shell-style cURL command into a request.
 pub fn parse(command: &str) -> Result<CurlRequest, String> {
     let mut tokens = tokenize(command)?;
@@ -430,6 +442,16 @@ mod tests {
             Some(MethodChoice::Patch)
         );
         assert!(parse("curl -X POST").is_err());
+    }
+
+    #[test]
+    fn request_name_uses_method_and_url_tail() {
+        let post = parse("curl -X POST 'https://example.com/v1/users/' -d '{}'").unwrap();
+        assert_eq!(request_name(&post), "POST users");
+        let get = parse("curl '{{base_url}}/echo?x=1'").unwrap();
+        assert_eq!(request_name(&get), "GET echo");
+        let host_only = parse("curl https://api.example.com").unwrap();
+        assert_eq!(request_name(&host_only), "GET api.example.com");
     }
 
     #[test]

@@ -1029,3 +1029,218 @@ fn history_search_filters_and_delete_removes_single_entry() {
     );
     assert!(rt.find("history-no-match").is_none());
 }
+
+#[test]
+fn sidebar_tabs_match_the_request_editor_underline_style() {
+    let mut rt = runtime();
+    let elements = rt.elements();
+    let find = |key: &str| elements.iter().find(|e| e.key.as_deref() == Some(key));
+    let collection = find("sidebar-tab-sidebar-tab-collection").expect("collection tab");
+    let history = find("sidebar-tab-sidebar-tab-history").expect("history tab");
+    assert_eq!(collection.role, "tab");
+    assert_eq!(history.role, "tab");
+    assert!(collection.focusable);
+
+    let sidebar_underline =
+        find("sidebar-tab-underline-sidebar-tab-collection").expect("active sidebar underline");
+    let editor_underline = find("tab-headers-underline").expect("active editor underline");
+    assert_eq!(sidebar_underline.rect[3], editor_underline.rect[3]);
+    assert_eq!(sidebar_underline.fill, editor_underline.fill);
+    assert!(sidebar_underline.fill.a > 0.0);
+    let inactive_underline =
+        find("sidebar-tab-underline-sidebar-tab-history").expect("inactive sidebar underline");
+    assert_eq!(inactive_underline.fill.a, 0.0);
+
+    rt.click("sidebar-tab-sidebar-tab-history");
+    rt.frame(0.0);
+    assert_eq!(rt.state.sidebar_tab, SidebarTab::History);
+    assert!(
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("sidebar-tab-underline-sidebar-tab-history"))
+            .is_some_and(|e| e.fill.a > 0.0),
+        "active sidebar tab shows the underline"
+    );
+}
+
+#[test]
+fn request_tab_context_menu_closes_duplicates_and_switches_tabs() {
+    let mut rt = runtime();
+    let initial = rt.state.open_tabs.clone();
+    let target = initial[0];
+
+    let open_menu = |rt: &mut Runtime<PostmanState>, target: u64| {
+        let (x, y) = rt
+            .find(&format!("request-tab-{target}"))
+            .expect("request tab");
+        rt.button_down(x, y, rune::PointerButton::Secondary);
+        rt.button_up(x, y, rune::PointerButton::Secondary);
+        rt.frame(0.0);
+        assert!(rt.state.context_menu.is_open());
+        assert_eq!(rt.state.context_kind, ContextKind::RequestTab);
+        assert_eq!(rt.state.context_target, Some(target));
+        assert!(rt.find("request-tab-context-menu").is_some());
+        assert!(rt.find("tree-context-menu").is_none());
+    };
+
+    open_menu(&mut rt, target);
+    rt.click("request-tab-context-item-7"); // Duplicate tab
+    rt.frame(0.0);
+    assert_eq!(rt.state.open_tabs.len(), initial.len() + 1);
+    assert!(!rt.state.context_menu.is_open());
+    let duplicate = rt.state.active_request_id;
+    assert!(!initial.contains(&duplicate));
+    assert_eq!(rt.state.selected_node, Some(duplicate));
+
+    open_menu(&mut rt, target);
+    rt.click("request-tab-context-item-4"); // Close other tabs
+    rt.frame(0.0);
+    assert_eq!(rt.state.open_tabs, vec![target]);
+    assert_eq!(rt.state.active_request_id, target);
+
+    open_menu(&mut rt, target);
+    rt.click("request-tab-context-item-3"); // Close tab
+    rt.frame(0.0);
+    assert!(!rt.state.open_tabs.contains(&target));
+    assert!(!rt.state.context_menu.is_open());
+
+    rt.update(|s, _| s.new_request(None));
+    rt.frame(0.0);
+    let last = rt.state.active_request_id;
+    open_menu(&mut rt, last);
+    rt.click("request-tab-context-item-5"); // Close all tabs
+    rt.frame(0.0);
+    assert!(!rt.state.open_tabs.contains(&target));
+    assert!(!rt.state.open_tabs.contains(&last));
+    assert_eq!(rt.state.open_tabs.len(), 1); // a blank tab stays open
+}
+
+#[test]
+fn request_tab_context_menu_save_and_save_as() {
+    let mut rt = runtime();
+    let initial = rt.state.open_tabs.clone();
+    let target = initial[0];
+    let source = rt.state.draft_by_id(target).unwrap().to_spec();
+    let dir = std::env::temp_dir().join(format!("apicraft-tab-save-{}", std::process::id()));
+    rt.state.data_dir = Some(dir.clone());
+
+    let open_menu = |rt: &mut Runtime<PostmanState>, target: u64| {
+        let (x, y) = rt
+            .find(&format!("request-tab-{target}"))
+            .expect("request tab");
+        rt.button_down(x, y, rune::PointerButton::Secondary);
+        rt.button_up(x, y, rune::PointerButton::Secondary);
+        rt.frame(0.0);
+        assert!(rt.find("request-tab-context-menu").is_some());
+    };
+
+    // Save writes the workspace state immediately.
+    open_menu(&mut rt, target);
+    rt.click("request-tab-context-item-0"); // Save
+    rt.frame(0.0);
+    assert!(!rt.state.context_menu.is_open());
+    assert!(rt.state.storage_error.is_none());
+    assert!(std::fs::read(crate::store::state_file(&dir)).is_ok());
+    assert!(!rt.state.last_saved.is_empty());
+
+    // Save as opens a name dialog and clones the request with the chosen name.
+    open_menu(&mut rt, target);
+    rt.click("request-tab-context-item-1"); // Save as…
+    rt.frame(0.0);
+    assert!(matches!(
+        rt.state.dialog,
+        Some(Dialog::SaveAsRequest { source_id, .. }) if source_id == target
+    ));
+    assert!(rt.find("save-as-dialog").is_some());
+    assert!(rt.find("dialog-name").is_some());
+
+    rt.update(|s, _| {
+        if let Some(Dialog::SaveAsRequest { name, .. }) = &mut s.dialog {
+            *name = TextEdit::new("Saved copy");
+        }
+    });
+    rt.click("dialog-save");
+    rt.frame(0.0);
+    assert!(rt.state.dialog.is_none());
+    assert_eq!(rt.state.open_tabs.len(), initial.len() + 1);
+    let copy_id = rt.state.active_request_id;
+    assert!(!initial.contains(&copy_id));
+    let copy = rt.state.draft_by_id(copy_id).unwrap().to_spec();
+    assert_eq!(copy.name, "Saved copy");
+    assert_eq!(copy.method, source.method);
+    assert_eq!(copy.url, source.url);
+
+    // Clean up the temporary auto-save directory.
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn codegen_dialog_renders_syntax_highlighted_scrollable_view() {
+    let mut rt = runtime();
+    rt.click("generate-code");
+    rt.frame(0.0);
+    let elements = rt.elements();
+    let find = |key: &str| elements.iter().find(|e| e.key.as_deref() == Some(key));
+    let output = find("codegen-output").expect("code view");
+    assert_ne!(
+        output.role, "textbox",
+        "generated code uses a syntax-highlighted CodeView, not a plain TextArea"
+    );
+    let viewport = find("codegen-viewport").expect("codegen viewport");
+    assert_eq!(viewport.scroll_axes, [false, true]);
+    assert!(viewport.rect[3] > 100.0);
+}
+
+#[test]
+fn editor_tab_add_row_buttons_share_the_top_right_position() {
+    let mut rt = runtime();
+    type RowCount = fn(&PostmanState) -> usize;
+    let cases: [(&str, &str, &str, RowCount); 4] = [
+        ("tab-headers", "headers-panel", "add-header", |s| {
+            s.active_draft().unwrap().headers.len()
+        }),
+        ("tab-params", "params-panel", "add-param-row", |s| {
+            s.active_draft().unwrap().query_params.len()
+        }),
+        ("tab-body", "body-panel", "add-body-kv", |s| {
+            s.active_draft().unwrap().params.len()
+        }),
+        ("tab-variables", "variables-panel", "add-variable", |s| {
+            s.active_draft().unwrap().response_variables.len()
+        }),
+    ];
+    for (tab, panel_key, add_key, count) in cases {
+        rt.click(tab);
+        if tab == "tab-body" {
+            rt.update(|s, _| {
+                s.active_draft_mut().unwrap().body_type = BodyType::UrlEncoded;
+            });
+        }
+        rt.frame(0.0);
+        let elements = rt.elements();
+        let find = |key: &str| {
+            elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("missing {key}"))
+        };
+        let panel = find(panel_key).rect;
+        let add = find(add_key).rect;
+        assert!(
+            add[1] >= panel[1] && add[1] + add[3] <= panel[1] + 80.0,
+            "{add_key} sits in the panel top toolbar: {:?} vs {:?}",
+            add,
+            panel
+        );
+        assert!(
+            add[0] + add[2] >= panel[0] + panel[2] - 40.0,
+            "{add_key} is right aligned: {:?} vs {:?}",
+            add,
+            panel
+        );
+        let before = count(&rt.state);
+        rt.click(add_key);
+        rt.frame(0.0);
+        assert_eq!(count(&rt.state), before + 1, "{add_key} appends a row");
+    }
+}

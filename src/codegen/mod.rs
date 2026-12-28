@@ -1,14 +1,21 @@
-//! Code generation: converts the canonical request spec into ready-to-run snippets for eight
+//! Code generation: converts the canonical request spec into ready-to-run snippets for fifteen
 //! targets. Each language lives in its own module; shared helpers resolve URL, headers and form
 //! parameters through the same pipeline APICraft uses when sending.
 
+mod c;
 mod csharp;
+mod dart;
 mod go;
 mod java;
+mod kotlin;
 mod node;
+mod php;
 mod powershell;
 mod python;
+mod raw;
+mod ruby;
 mod rust;
+mod swift;
 
 use serde::{Deserialize, Serialize};
 
@@ -26,10 +33,17 @@ pub enum CodeGenTarget {
     Java,
     CSharp,
     Rust,
+    Ruby,
+    Php,
+    Dart,
+    Kotlin,
+    Swift,
+    C,
+    RawHttp,
 }
 
 impl CodeGenTarget {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 15] = [
         Self::Curl,
         Self::Python,
         Self::Node,
@@ -38,6 +52,13 @@ impl CodeGenTarget {
         Self::Java,
         Self::CSharp,
         Self::Rust,
+        Self::Ruby,
+        Self::Php,
+        Self::Dart,
+        Self::Kotlin,
+        Self::Swift,
+        Self::C,
+        Self::RawHttp,
     ];
 
     pub const fn label(self) -> &'static str {
@@ -50,6 +71,13 @@ impl CodeGenTarget {
             Self::Java => "Java (HttpClient)",
             Self::CSharp => "C# (HttpClient)",
             Self::Rust => "Rust (reqwest)",
+            Self::Ruby => "Ruby (Net::HTTP)",
+            Self::Php => "PHP (cURL)",
+            Self::Dart => "Dart (http)",
+            Self::Kotlin => "Kotlin (HttpURLConnection)",
+            Self::Swift => "Swift (URLSession)",
+            Self::C => "C (libcurl)",
+            Self::RawHttp => "Raw HTTP request",
         }
     }
 
@@ -63,6 +91,34 @@ impl CodeGenTarget {
             Self::Java => "java",
             Self::CSharp => "csharp",
             Self::Rust => "rust",
+            Self::Ruby => "ruby",
+            Self::Php => "php",
+            Self::Dart => "dart",
+            Self::Kotlin => "kotlin",
+            Self::Swift => "swift",
+            Self::C => "c",
+            Self::RawHttp => "raw-http",
+        }
+    }
+
+    /// Built-in `rune-highlights` lexer name used to colorize generated snippets.
+    pub const fn highlight_lang(self) -> &'static str {
+        match self {
+            Self::Curl => "bash",
+            Self::Python => "python",
+            Self::Node => "javascript",
+            Self::Go => "go",
+            Self::PowerShell => "powershell",
+            Self::Java => "java",
+            Self::CSharp => "csharp",
+            Self::Rust => "rust",
+            Self::Ruby => "ruby",
+            Self::Php => "php",
+            Self::Dart => "dart",
+            Self::Kotlin => "kotlin",
+            Self::Swift => "swift",
+            Self::C => "c",
+            Self::RawHttp => "http",
         }
     }
 
@@ -75,6 +131,13 @@ impl CodeGenTarget {
             "java" => Self::Java,
             "csharp" => Self::CSharp,
             "rust" => Self::Rust,
+            "ruby" => Self::Ruby,
+            "php" => Self::Php,
+            "dart" => Self::Dart,
+            "kotlin" => Self::Kotlin,
+            "swift" => Self::Swift,
+            "c" => Self::C,
+            "raw-http" => Self::RawHttp,
             _ => Self::Curl,
         }
     }
@@ -112,6 +175,13 @@ pub fn generate_for(
         CodeGenTarget::Java => java::generate_java(spec, vars),
         CodeGenTarget::CSharp => csharp::generate_csharp(spec, vars),
         CodeGenTarget::Rust => rust::generate_rust(spec, vars),
+        CodeGenTarget::Ruby => ruby::generate_ruby(spec, vars),
+        CodeGenTarget::Php => php::generate_php(spec, vars),
+        CodeGenTarget::Dart => dart::generate_dart(spec, vars),
+        CodeGenTarget::Kotlin => kotlin::generate_kotlin(spec, vars),
+        CodeGenTarget::Swift => swift::generate_swift(spec, vars),
+        CodeGenTarget::C => c::generate_c(spec, vars),
+        CodeGenTarget::RawHttp => raw::generate_raw(spec, vars),
     }
 }
 
@@ -276,11 +346,96 @@ mod tests {
     }
 
     #[test]
+    fn additional_targets_generate_expected_snippets() {
+        let spec = test_draft().to_spec();
+
+        let ruby = generate_for(&spec, &[], CodeGenTarget::Ruby);
+        assert!(ruby.contains("require 'net/http'"));
+        assert!(ruby.contains("Net::HTTP::Post.new(uri)"));
+        assert!(ruby.contains("request[\"Authorization\"] = \"Bearer abc123\""));
+        assert!(ruby.contains("request.body = \"{\\\"name\\\":\\\"john\\\"}\""));
+
+        let php = generate_for(&spec, &[], CodeGenTarget::Php);
+        assert!(php.contains("<?php"));
+        assert!(php.contains("curl_init("));
+        assert!(php.contains("\"Authorization: Bearer abc123\""));
+
+        let dart = generate_for(&spec, &[], CodeGenTarget::Dart);
+        assert!(dart.contains("package:http/http.dart"));
+        assert!(dart.contains("http.Request('POST', url)"));
+        assert!(dart.contains("request.headers['Authorization'] = 'Bearer abc123'"));
+        assert!(dart.contains("request.body = '"));
+
+        let kotlin = generate_for(&spec, &[], CodeGenTarget::Kotlin);
+        assert!(kotlin.contains("java.net.HttpURLConnection"));
+        assert!(kotlin.contains("connection.requestMethod = \"POST\""));
+        assert!(kotlin.contains("connection.setRequestProperty(\"Authorization\""));
+        assert!(kotlin.contains("Bearer abc123"));
+
+        let swift = generate_for(&spec, &[], CodeGenTarget::Swift);
+        assert!(swift.contains("import Foundation"));
+        assert!(swift.contains("URLSession.shared.data(for: request)"));
+        assert!(swift.contains("request.setValue(\"Bearer abc123\""));
+
+        let c = generate_for(&spec, &[], CodeGenTarget::C);
+        assert!(c.contains("#include <curl/curl.h>"));
+        assert!(c.contains("curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, \"POST\")"));
+        assert!(c.contains("\"Authorization: Bearer abc123\""));
+
+        let raw = generate_for(&spec, &[], CodeGenTarget::RawHttp);
+        assert!(raw.starts_with("POST /v1/users HTTP/1.1\r\n"));
+        assert!(raw.contains("Host: api.example.com\r\n"));
+        assert!(raw.contains("Authorization: Bearer abc123\r\n"));
+        assert!(raw.contains("Content-Type: application/json\r\n"));
+        assert!(raw.contains("Content-Length: 15\r\n"));
+        assert!(raw.ends_with("{\"name\":\"john\"}"));
+    }
+
+    #[test]
+    fn additional_targets_handle_multipart_files() {
+        let mut draft = RequestDraft::new("upload", None);
+        draft.method = MethodChoice::Post;
+        draft.url = TextEdit::new("https://api.example.com/upload");
+        draft.body_type = BodyType::MultipartForm;
+        let mut file = HeaderRow::new("file".to_owned(), String::new());
+        file.is_file = true;
+        file.file_path = Some(std::path::PathBuf::from("/tmp/a.bin"));
+        draft.params = vec![HeaderRow::new("user".to_owned(), "alice".to_owned()), file];
+        let spec = draft.to_spec();
+
+        for target in [
+            CodeGenTarget::Ruby,
+            CodeGenTarget::Php,
+            CodeGenTarget::Dart,
+            CodeGenTarget::Kotlin,
+            CodeGenTarget::Swift,
+            CodeGenTarget::C,
+            CodeGenTarget::RawHttp,
+        ] {
+            let code = generate_for(&spec, &[], target);
+            assert!(
+                code.contains("alice"),
+                "missing field in {target:?}:\n{code}"
+            );
+            assert!(
+                code.contains("a.bin"),
+                "missing file in {target:?}:\n{code}"
+            );
+        }
+    }
+
+    #[test]
     fn target_ids_roundtrip_for_every_language() {
         for target in CodeGenTarget::ALL {
             assert_eq!(CodeGenTarget::from_id(target.id()), target);
             assert!(!target.label().is_empty());
+            assert!(!target.highlight_lang().is_empty());
         }
+        assert_eq!(CodeGenTarget::Curl.highlight_lang(), "bash");
+        assert_eq!(CodeGenTarget::RawHttp.highlight_lang(), "http");
+        assert_eq!(CodeGenTarget::CSharp.highlight_lang(), "csharp");
+        assert_eq!(CodeGenTarget::Swift.highlight_lang(), "swift");
+        assert_eq!(CodeGenTarget::Rust.highlight_lang(), "rust");
     }
 
     #[test]
