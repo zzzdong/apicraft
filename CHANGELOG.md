@@ -4,7 +4,25 @@ All notable changes to APICraft will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.1.0] - 2026-12-29
+
+### Added
+- **Unified Import dialog** (`open-import` in the sidebar, code button area in the request bar): paste a cURL command to create and open a new request, paste or choose a Postman Collection v2.1 JSON file, or paste/choose an OpenAPI 3.x / Swagger 2.0 JSON/YAML document
+- **Open request tab context menu**: `Save` (flush the workspace to disk immediately), `Save as…` (name dialog that clones the request as a new collection item), `Close tab`, `Close other tabs`, `Close all tabs` and `Duplicate tab`
+- **Seven new code generation targets**: Ruby (Net::HTTP), PHP (cURL), Dart (http), Kotlin (HttpURLConnection), Swift (URLSession), C (libcurl) and Raw HTTP/1.1 message — 15 targets in total, now rendered in a syntax-highlighted scrollable code view
+- **Variable scopes**: global, collection, folder, environment and local variables with deterministic precedence (Global < Collection < Folder < Environment < Local), secret marking/masking, Postman-compatible environment/globals JSON import/export, and a variable status strip that highlights resolved and unresolved `{{variables}}` plus a variable insertion picker
+- **Postman-compatible scripting**: `pm.environment`, `pm.collectionVariables`, `pm.globals`, `pm.variables`, `pm.request`, `pm.response`, `pm.test`, `pm.expect` assertions, `pm.sendRequest` and legacy helpers. Collection/folder pre-request/test scripts and auth now inherit into requests and runner executions; variable writes flow back to their scopes
+- **Authentication**: OAuth 2.0 (client credentials, authorization code with PKCE, token refresh/cache), AWS Signature Version 4, JWT inspection in the Bearer panel, and SHA-256 Digest authentication
+- **Request editing**: GraphQL body mode (query + JSON variables), binary file body, custom raw Content-Type override, bulk key/value editing dialogs, and per-request overrides for timeout, redirects, TLS verification, proxy and retries
+- **Collection runner**: iterations, CSV/JSON data files, delay, fail-fast, retries, live progress and JUnit/JSON/HTML report export, with collection/folder variables, scripts and auth applied to each request
+- **Response viewer**: image previews, hex/binary view, body search with match counts, response comparison against the previous response, and saved response examples per request
+
+### Changed
+- Sidebar tabs (Collection / History / Environment) now use the same accent-underline style as the request editor sub-tabs
+- The request bar icon next to Send now generates code; import lives in the sidebar collection toolbar, with duplicate app-bar code generation removed
+- Add-row buttons in Headers, Params, Body (form) and Variables now all sit in the top-right toolbar of their panel
+- Windows builds use the GUI subsystem (`windows_subsystem = "windows"`), so no extra console window appears
+- Updated `README.md` and `docs/ROADMAP.md` for the expanded import and codegen features
 
 ### Fixed
 - Response bodies between 64 KiB and the in-memory limit are kept in full instead of being silently truncated to the 64 KiB preview; streamed responses still keep the full body in a temporary file. Temporary response files are also cleaned up after runner requests, Digest retries, write failures and on application exit.
@@ -14,7 +32,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - Cookies set during a collection run are merged back into the session cookie jar (including deletions); redirect responses store `Set-Cookie` with per-hop URL scoping, send matching cookies on later hops, and only forward credentials to the same origin (custom API key headers included).
 - Cookie matching follows RFC 6265 for exact `Path` matches, lowercases `Domain` attributes, rejects `Secure` cookies from insecure origins and evicts expired cookies.
 - Code generation now includes the default `Content-Type` that the request compiler adds on send; generated Go snippets import only what they use, avoid `body` redeclaration, and use the real multipart file paths; Ruby multipart escaping and C# custom `Content-Type` are fixed.
-- cURL import supports `-F`/`--form` (including `@file`, `;filename=` and `;type=`), so exported multipart cURL commands round-trip with file MIME types and without conflicting Content-Type headers.
+- cURL import supports `-F`/`--form` (including `@file`, `;filename=` and `;type=`) so exported multipart cURL commands round-trip with file MIME types and without conflicting Content-Type headers.
 - Node.js, Swift and Kotlin code generation escapes quotes and multipart CRLF correctly; the Swift/Kotlin multipart heads no longer produce invalid syntax or double-escaped values.
 - Test scripts and response variable extraction read the full streamed body file (up to 16 MiB) instead of only the 64 KiB preview; JSON path extraction supports array indexes and scalar values.
 - Redirect resolution normalizes `.`/`..` path segments, `NO_PROXY` handles bracketed IPv6 hosts with ports, and Digest challenge parsing tolerates commas inside quoted values; Digest retries target the final redirected URL and method.
@@ -23,24 +41,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - OpenAPI YAML imports tolerate unquoted numeric keys (e.g. response status codes); proxy environment handling prefers `HTTP(S)_PROXY` over `ALL_PROXY` and honors the configured `NO_PROXY` list; HTTP clients are cached across requests until connection settings change.
 
 ### Technical notes
-- 196 unit and headless UI tests.
-
-## [0.1.0] - 2026-12-28
-
-### Added
-- **Unified Import dialog** (`open-import` in the sidebar, code button area in the request bar): paste a cURL command to create and open a new request, paste or choose a Postman Collection v2.1 JSON file, or paste/choose an OpenAPI 3.x / Swagger 2.0 JSON/YAML document
-- **Open request tab context menu**: `Save` (flush the workspace to disk immediately), `Save as…` (name dialog that clones the request as a new collection item), `Close tab`, `Close other tabs`, `Close all tabs` and `Duplicate tab`
-- **Seven new code generation targets**: Ruby (Net::HTTP), PHP (cURL), Dart (http), Kotlin (HttpURLConnection), Swift (URLSession), C (libcurl) and Raw HTTP/1.1 message — 15 targets in total, now rendered in a syntax-highlighted scrollable code view
-
-### Changed
-- Sidebar tabs (Collection / History / Environment) now use the same accent-underline style as the request editor sub-tabs
-- The request bar icon next to Send now generates code; import lives in the sidebar collection toolbar, with duplicate app-bar code generation removed
-- Add-row buttons in Headers, Params, Body (form) and Variables now all sit in the top-right toolbar of their panel
-- Windows builds use the GUI subsystem (`windows_subsystem = "windows"`), so no extra console window appears
-- Updated `README.md` and `docs/ROADMAP.md` for the expanded import and codegen features
-
-### Technical notes
-- 143 unit and headless UI tests
+- 196 unit and headless UI tests
 - MSRV: Rust 1.88 (edition 2024)
 
 [0.1.0]: https://github.com/zzzdong/apicraft/releases/tag/v0.1.0
