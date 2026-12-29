@@ -9,9 +9,9 @@ use rune::{Latest, TextEdit, Tx, Waker};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
-use crate::state::http::{execute_http, run_post_response_script};
+use crate::state::http::{HttpOutcome, execute_http, run_post_response_script};
 use crate::state::{
-    AppSettings, AuthSpec, KvPair, MethodChoice, RequestSpec, ResponseVariableSpec,
+    AppSettings, AuthSpec, CompiledRequest, KvPair, MethodChoice, RequestSpec, ResponseVariableSpec,
 };
 use ::http::Uri;
 
@@ -222,7 +222,7 @@ pub type EnvVarRow = KvRow;
 pub struct ResponseView {
     pub status: u16,
     pub reason: String,
-    /// First 64 KiB of the response body for UI display.
+    /// Full body for in-memory responses, or the first 64 KiB preview when streamed to a file.
     pub body: String,
     pub bytes_received: u64,
     /// Set when the body exceeded the in-memory threshold and was streamed to a temp file.
@@ -256,7 +256,7 @@ pub struct RequestHistoryEntry {
     pub request: Option<HistoryRequest>,
 }
 
-/// Editable request fields captured for history replay.
+/// Editable request fields captured at send time for history replay.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct HistoryRequest {
     #[serde(default)]
@@ -273,6 +273,18 @@ pub struct HistoryRequest {
     pub body: String,
     #[serde(default, deserialize_with = "deserialize_kv_pairs")]
     pub params: Vec<KvPair>,
+    #[serde(default)]
+    pub auth: Option<AuthSpec>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
+    #[serde(default)]
+    pub tests_enabled: Option<bool>,
+    #[serde(default)]
+    pub tests: Option<String>,
+    #[serde(default)]
+    pub response_variables: Option<Vec<ResponseVariableSpec>>,
 }
 
 /// Accepts both legacy `(name, value)` pair arrays and full `KvPair` objects in saved history.
@@ -538,6 +550,7 @@ impl Cookie {
             return None;
         }
         let uri: Uri = url.parse().ok()?;
+        let secure_origin = uri.scheme() == Some(&::http::uri::Scheme::HTTPS);
         let host = uri.host()?.to_ascii_lowercase();
         let request_path = uri.path();
         let mut domain = host.clone();
@@ -558,13 +571,15 @@ impl Cookie {
             };
             match key.to_ascii_lowercase().as_str() {
                 "domain" => {
-                    if let Some(value) = val
-                        && let Some(candidate) = value.strip_prefix('.').or(Some(value))
-                        && !candidate.is_empty()
-                        && (host == candidate || host.ends_with(&format!(".{candidate}")))
-                    {
-                        domain = candidate.to_ascii_lowercase();
-                        host_only = false;
+                    if let Some(value) = val {
+                        let candidate = value.strip_prefix('.').unwrap_or(value);
+                        let candidate = candidate.to_ascii_lowercase();
+                        if !candidate.is_empty()
+                            && (host == candidate || host.ends_with(&format!(".{candidate}")))
+                        {
+                            domain = candidate;
+                            host_only = false;
+                        }
                     }
                 }
                 "path" => {
@@ -596,6 +611,11 @@ impl Cookie {
             }
         }
 
+        // RFC 6265 §5.3 step 10: ignore Secure cookies received over an insecure origin.
+        if secure && !secure_origin {
+            return None;
+        }
+
         Some(Self {
             name,
             value: value.trim().to_owned(),
@@ -618,6 +638,15 @@ impl Cookie {
         }
     }
 
+    /// Seconds until this cookie expires, when it has an explicit lifetime.
+    pub fn remaining_secs(&self) -> Option<u64> {
+        self.max_age.map(|max_age| {
+            self.created_at
+                .saturating_add(max_age)
+                .saturating_sub(now_secs())
+        })
+    }
+
     /// Whether the cookie matches the given domain (RFC 6265 §5.1.3).
     pub fn matches_domain(&self, domain: &str) -> bool {
         let d = domain.to_ascii_lowercase();
@@ -629,9 +658,10 @@ impl Cookie {
         }
     }
 
-    /// Whether the cookie matches the given path.
+    /// Whether the cookie matches the given path (RFC 6265 §5.1.4).
     pub fn matches_path(&self, path: &str) -> bool {
         self.path == "/"
+            || path == self.path
             || (path.starts_with(&self.path)
                 && (self.path.ends_with('/')
                     || path.as_bytes().get(self.path.len()) == Some(&b'/')))
@@ -725,9 +755,10 @@ impl CookieJar {
 
     /// Add or update a cookie from a Set-Cookie header.
     pub fn set_cookie(&mut self, cookie: Cookie) {
-        // Remove existing cookie with same name/domain/path.
+        // Remove matching identity entries and purge expired cookies while we are at it.
         self.cookies.retain(|c| {
-            !(c.name == cookie.name && c.domain == cookie.domain && c.path == cookie.path)
+            !c.is_expired()
+                && !(c.name == cookie.name && c.domain == cookie.domain && c.path == cookie.path)
         });
         if !cookie.is_expired() {
             self.cookies.push(cookie);
@@ -763,8 +794,8 @@ pub(crate) fn ui_rows(pairs: Vec<KvPair>) -> Vec<HeaderRow> {
 pub struct PollOutcome {
     pub changed: bool,
     pub history: Option<RequestHistoryEntry>,
-    /// Present only when a response newly arrived, so sessions process Set-Cookie exactly once.
-    pub response: Option<ResponseView>,
+    /// `(url, Set-Cookie value)` pairs observed while the request ran (including redirects).
+    pub cookies: Vec<(String, String)>,
 }
 
 /// Upper bound on bytes read from a streamed body file for tests and variable extraction.
@@ -843,8 +874,10 @@ pub struct RequestDraft {
     pub response_body: TextEdit,
     pub error: Option<String>,
     pub in_flight: bool,
-    pub latest: Latest<Result<ResponseView, String>>,
+    pub latest: Latest<Result<HttpOutcome, String>>,
     pub cancel: CancellationToken,
+    /// Request snapshot captured when the in-flight request was sent, used for history entries.
+    pub pending_request: Option<HistoryRequest>,
 }
 
 impl RequestDraft {
@@ -884,6 +917,7 @@ impl RequestDraft {
             in_flight: false,
             latest,
             cancel: CancellationToken::new(),
+            pending_request: None,
         }
     }
 
@@ -961,6 +995,7 @@ impl RequestDraft {
         self.clear_response();
         self.error = None;
         self.in_flight = false;
+        self.pending_request = None;
         self.cancel.cancel();
         self.cancel = CancellationToken::new();
         self.latest = match waker {
@@ -1074,7 +1109,7 @@ impl RequestDraft {
     pub fn send(
         &mut self,
         env_vars: &[(String, String)],
-        cookie_header: Option<String>,
+        cookie_jar: Option<CookieJar>,
         settings: AppSettings,
         tx: &mut Tx,
     ) {
@@ -1088,10 +1123,9 @@ impl RequestDraft {
         let mut all_vars: Vec<(String, String)> = env_vars.to_vec();
         all_vars.extend(self.extracted_variables.iter().cloned());
 
-        let (compiled, effects) = match self
-            .to_spec()
-            .compile_with_effects(&all_vars, cookie_header.as_deref())
-        {
+        let spec = self.to_spec();
+        let history_snapshot = history_request_from_spec(&spec);
+        let (compiled, effects) = match spec.compile_with_effects(&all_vars, None) {
             Ok(result) => result,
             Err(err) => {
                 let message = err.message().to_owned();
@@ -1130,62 +1164,74 @@ impl RequestDraft {
 
         self.in_flight = true;
         self.error = None;
+        self.pending_request = Some(history_snapshot);
         self.clear_response();
 
         self.latest.request((), move |()| {
-            let mut result = execute_http(compiled.clone(), settings.clone(), cancel.clone());
+            let mut result = execute_http(
+                compiled.clone(),
+                settings.clone(),
+                cancel.clone(),
+                cookie_jar.clone(),
+            );
             // HTTP Digest (RFC 7616): the initial request carries no Authorization header. If the
             // server challenges with 401 + WWW-Authenticate: Digest, compute the response and
             // resend exactly once with the Authorization header.
-            if let Ok(ref response) = result
-                && response.status == 401
-                && auth_type == AuthType::DigestAuth
-                && !username.is_empty()
-                && !password.is_empty()
-                && let Some(digest_header) = build_digest_authorization(
-                    &response.headers,
-                    &compiled.method,
-                    &compiled.url,
-                    &username,
-                    &password,
-                )
-            {
-                let mut retry = compiled.clone();
-                crate::state::http::set_header(
-                    &mut retry.headers,
-                    "Authorization".to_owned(),
-                    digest_header,
-                );
-                result = execute_http(retry, settings, cancel);
+            let retry_plan = match &result {
+                Ok(outcome)
+                    if outcome.response.status == 401
+                        && auth_type == AuthType::DigestAuth
+                        && !username.is_empty()
+                        && !password.is_empty() =>
+                {
+                    build_digest_retry(&compiled, outcome, &username, &password).map(|retry| {
+                        (
+                            retry,
+                            outcome.set_cookies.clone(),
+                            outcome.response.body_file.clone(),
+                        )
+                    })
+                }
+                _ => None,
+            };
+            if let Some((retry, first_cookies, first_file)) = retry_plan {
+                if let Some(path) = first_file {
+                    std::fs::remove_file(path).ok();
+                }
+                let retry_jar = cookie_jar.clone().map(|mut jar| {
+                    crate::state::http::apply_set_cookies(&mut jar, &first_cookies);
+                    jar
+                });
+                result = execute_http(retry, settings, cancel, retry_jar).map(|mut outcome| {
+                    let mut cookies = first_cookies;
+                    cookies.extend(outcome.set_cookies);
+                    outcome.set_cookies = cookies;
+                    outcome
+                });
             }
             result
         });
         tx.instant();
     }
 
-    /// Land a completed request, returning the history entry and response for session handling.
+    /// Land a completed request, returning the history entry and cookies for session handling.
     pub fn poll_latest(&mut self, next_history_id: u64, tx: &mut Tx) -> PollOutcome {
         let Some(result) = self.latest.take() else {
             return PollOutcome::default();
         };
         tx.instant();
         self.in_flight = false;
-        let spec = self.to_spec();
-        let request_snapshot = HistoryRequest {
-            method: spec.method.label().to_owned(),
-            url: spec.url.clone(),
-            headers: spec.headers.into_iter().filter(|p| p.is_named()).collect(),
-            query_params: spec
-                .query_params
-                .into_iter()
-                .filter(|p| p.is_named())
-                .collect(),
-            body_type: spec.body_type,
-            body: spec.body.clone(),
-            params: spec.params.into_iter().filter(|p| p.is_named()).collect(),
-        };
+        let request_snapshot = self
+            .pending_request
+            .take()
+            .unwrap_or_else(|| history_request_from_spec(&self.to_spec()));
         match result {
-            Ok(response) => {
+            Ok(outcome) => {
+                let HttpOutcome {
+                    response,
+                    set_cookies,
+                    ..
+                } = outcome;
                 if let Some(old) = &self.response
                     && let Some(path) = &old.body_file
                     && old.body_file != response.body_file
@@ -1222,8 +1268,8 @@ impl RequestDraft {
 
                 let mut entry = RequestHistoryEntry::new(
                     next_history_id,
-                    self.method.label().to_owned(),
-                    self.url.text.clone(),
+                    request_snapshot.method.clone(),
+                    request_snapshot.url.clone(),
                     response.status,
                     response.reason.clone(),
                     response.duration_ms,
@@ -1234,7 +1280,7 @@ impl RequestDraft {
                 PollOutcome {
                     changed: true,
                     history: Some(entry),
-                    response: Some(response),
+                    cookies: set_cookies,
                 }
             }
             Err(message) => {
@@ -1242,8 +1288,8 @@ impl RequestDraft {
                 self.error = Some(message.clone());
                 let mut entry = RequestHistoryEntry::new(
                     next_history_id,
-                    self.method.label().to_owned(),
-                    self.url.text.clone(),
+                    request_snapshot.method.clone(),
+                    request_snapshot.url.clone(),
                     0,
                     message,
                     0,
@@ -1254,11 +1300,82 @@ impl RequestDraft {
                 PollOutcome {
                     changed: true,
                     history: Some(entry),
-                    response: None,
+                    cookies: Vec::new(),
                 }
             }
         }
     }
+}
+
+fn history_request_from_spec(spec: &RequestSpec) -> HistoryRequest {
+    HistoryRequest {
+        method: spec.method.label().to_owned(),
+        url: spec.url.clone(),
+        headers: spec
+            .headers
+            .iter()
+            .filter(|p| p.is_named())
+            .cloned()
+            .collect(),
+        query_params: spec
+            .query_params
+            .iter()
+            .filter(|p| p.is_named())
+            .cloned()
+            .collect(),
+        body_type: spec.body_type,
+        body: spec.body.clone(),
+        params: spec
+            .params
+            .iter()
+            .filter(|p| p.is_named())
+            .cloned()
+            .collect(),
+        auth: Some(spec.auth.clone()),
+        description: Some(spec.description.clone()),
+        tags: Some(spec.tags.clone()),
+        tests_enabled: Some(spec.tests_enabled),
+        tests: Some(spec.tests.clone()),
+        response_variables: Some(spec.response_variables.clone()),
+    }
+}
+
+/// Builds the one-shot digest retry targeting the final URL/method of the redirect chain.
+pub(crate) fn build_digest_retry(
+    compiled: &CompiledRequest,
+    outcome: &HttpOutcome,
+    username: &str,
+    password: &str,
+) -> Option<CompiledRequest> {
+    let final_url = outcome
+        .response
+        .final_url
+        .as_deref()
+        .unwrap_or(&compiled.url);
+    let digest_header = build_digest_authorization(
+        &outcome.response.headers,
+        &outcome.final_method,
+        final_url,
+        username,
+        password,
+    )?;
+    let mut retry = compiled.clone();
+    retry.url = final_url.to_owned();
+    retry.method = outcome.final_method.clone();
+    if retry.method == http::Method::GET || retry.method == http::Method::HEAD {
+        retry.body.clear();
+        retry.headers.retain(|(name, _)| {
+            !name.eq_ignore_ascii_case("content-type")
+                && !name.eq_ignore_ascii_case("content-length")
+                && !name.eq_ignore_ascii_case("transfer-encoding")
+        });
+    }
+    crate::state::http::set_header(
+        &mut retry.headers,
+        "Authorization".to_owned(),
+        digest_header,
+    );
+    Some(retry)
 }
 
 /// Computes an HTTP Digest (RFC 7616) `Authorization` header value from a `401` challenge.
@@ -1506,8 +1623,8 @@ mod tests {
         let response = ResponseView {
             status: 200,
             reason: "OK".to_owned(),
-            body: r#"{"access_token":"abc123","user":{"id":42,"name":"john"}}"#.to_owned(),
-            bytes_received: 40,
+            body: r#"{"access_token":"abc123","user":{"id":42,"name":"john"},"items":[{"sku":"A-1"},{"sku":"B-2"}]}"#.to_owned(),
+            bytes_received: 87,
             body_file: None,
             headers: vec![],
             duration_ms: 0,
@@ -1533,6 +1650,57 @@ mod tests {
             extract_response_variable(&response, &var2),
             Some("john".to_owned())
         );
+
+        let numeric = ResponseVariable::new(
+            "user_id".to_owned(),
+            ResponseVariableSource::JsonPath,
+            "$.user.id".to_owned(),
+        );
+        assert_eq!(
+            extract_response_variable(&response, &numeric),
+            Some("42".to_owned())
+        );
+
+        let array_item = ResponseVariable::new(
+            "second_sku".to_owned(),
+            ResponseVariableSource::JsonPath,
+            "$.items[1].sku".to_owned(),
+        );
+        assert_eq!(
+            extract_response_variable(&response, &array_item),
+            Some("B-2".to_owned())
+        );
+    }
+
+    #[test]
+    fn history_request_snapshot_includes_auth_tests_and_docs() {
+        let mut draft = RequestDraft::new("history", None);
+        draft.method = MethodChoice::Post;
+        draft.url = TextEdit::new("https://api.test/x");
+        draft.auth.auth_type = AuthType::BasicAuth;
+        draft.auth.username = TextEdit::new("alice");
+        draft.description = TextEdit::new("Docs");
+        draft.tags = vec![TextEdit::new("billing")];
+        draft.tests_enabled = true;
+        draft.tests = TextEdit::new("pm.assert(true, \"ok\");");
+        draft.response_variables.push(ResponseVariable::new(
+            "id",
+            ResponseVariableSource::JsonPath,
+            "$.id",
+        ));
+        let snapshot = history_request_from_spec(&draft.to_spec());
+        assert_eq!(
+            snapshot.auth.as_ref().map(|auth| auth.auth_type),
+            Some(AuthType::BasicAuth)
+        );
+        assert_eq!(
+            snapshot.auth.as_ref().map(|auth| auth.username.as_str()),
+            Some("alice")
+        );
+        assert_eq!(snapshot.description.as_deref(), Some("Docs"));
+        assert_eq!(snapshot.tags, Some(vec!["billing".to_owned()]));
+        assert_eq!(snapshot.tests_enabled, Some(true));
+        assert_eq!(snapshot.response_variables.as_ref().map(Vec::len), Some(1));
     }
 
     #[test]

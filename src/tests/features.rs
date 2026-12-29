@@ -344,6 +344,34 @@ fn large_response_streams_to_a_file_instead_of_memory() {
 }
 
 #[test]
+fn medium_in_memory_response_keeps_the_full_body() {
+    let size = 128 * 1024;
+    let (base, server) = spawn_streaming_server(size, Duration::ZERO);
+    let mut rt = runtime();
+    rt.update(|s, _| {
+        s.active_draft_mut().unwrap().url = TextEdit::new(format!("{base}/medium"));
+    });
+    rt.click("send");
+    wait_for_reply(&mut rt);
+
+    let response = rt
+        .state
+        .active_draft()
+        .unwrap()
+        .response
+        .clone()
+        .expect("response");
+    assert_eq!(response.bytes_received, size as u64);
+    assert_eq!(
+        response.body.len(),
+        size,
+        "in-memory body must not be truncated to the 64 KiB preview"
+    );
+    assert!(response.body_file.is_none(), "128 KiB stays in memory");
+    server.join().expect("server thread");
+}
+
+#[test]
 fn request_timeout_aborts_a_silent_server() {
     let (base, server) = spawn_streaming_server(16, Duration::from_secs(5));
     let mut rt = runtime();
@@ -426,9 +454,11 @@ fn cancelled_token_aborts_execute_http() {
             url: "http://127.0.0.1:1/unused".to_owned(),
             headers: vec![],
             body: Vec::new(),
+            strip_on_redirect: Vec::new(),
         },
         AppSettings::default(),
         token,
+        None,
     );
     assert_eq!(result.err().as_deref(), Some("Request cancelled"));
 }
@@ -526,6 +556,10 @@ fn redirect_switches_put_to_get_and_strips_credentials_across_origins() {
             HeaderRow::new("Cookie".to_owned(), "a=1".to_owned()),
             HeaderRow::new("Content-Type".to_owned(), "text/plain".to_owned()),
         ];
+        draft.auth.auth_type = crate::state::AuthType::ApiKey;
+        draft.auth.api_key = TextEdit::new("X-Api-Key".to_owned());
+        draft.auth.api_key_value = TextEdit::new("secret".to_owned());
+        draft.auth.api_key_location = crate::state::ApiKeyLocation::Header;
         draft.body = TextEdit::new("payload".to_owned());
     });
     rt.click("send");
@@ -543,6 +577,64 @@ fn redirect_switches_put_to_get_and_strips_credentials_across_origins() {
     assert!(header(&captured.headers, "authorization").is_none());
     assert!(header(&captured.headers, "cookie").is_none());
     assert!(header(&captured.headers, "content-type").is_none());
+    assert!(
+        header(&captured.headers, "x-api-key").is_none(),
+        "custom API key header must not leak across origins"
+    );
+}
+
+#[test]
+fn redirect_set_cookie_is_stored_and_sent_on_the_next_hop() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind redirect server");
+    let addr = listener.local_addr().expect("addr");
+    let (tx, rx) = mpsc::channel::<Captured>();
+    let server = thread::spawn(move || {
+        let (mut first, _) = listener.accept().expect("accept first hop");
+        tx.send(read_request(&first)).ok();
+        let reply = format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://{addr}/final\r\nSet-Cookie: hop=1; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        first.write_all(reply.as_bytes()).expect("redirect reply");
+        let (mut second, _) = listener.accept().expect("accept final hop");
+        tx.send(read_request(&second)).ok();
+        second
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .expect("final reply");
+    });
+    let mut rt = runtime();
+    rt.update(|s, _| {
+        s.active_draft_mut().unwrap().url = TextEdit::new(format!("http://{addr}/start"));
+    });
+    rt.click("send");
+    wait_for_reply(&mut rt);
+    server.join().expect("redirect server");
+
+    let first = rx.recv().expect("first hop request");
+    let second = rx.recv().expect("final hop request");
+    assert!(header(&first.headers, "cookie").is_none());
+    assert_eq!(
+        header(&second.headers, "cookie").as_deref(),
+        Some("hop=1"),
+        "intermediate Set-Cookie is sent on the next hop"
+    );
+    assert!(
+        rt.state
+            .cookie_jar
+            .cookies
+            .iter()
+            .any(|cookie| cookie.name == "hop"),
+        "intermediate Set-Cookie is merged into the session jar"
+    );
+    assert_eq!(
+        rt.state
+            .active_draft()
+            .unwrap()
+            .response
+            .as_ref()
+            .unwrap()
+            .body,
+        "ok"
+    );
 }
 
 #[test]

@@ -92,17 +92,16 @@ fn resolve_proxy(
             (url.to_owned(), settings.no_proxy.clone())
         }
         ProxyMode::FromEnv => {
-            let proxy = [
-                "ALL_PROXY",
-                "all_proxy",
-                if https { "HTTPS_PROXY" } else { "HTTP_PROXY" },
-                if https { "https_proxy" } else { "http_proxy" },
-            ]
-            .into_iter()
-            .find_map(|key| std::env::var(key).ok().filter(|v| !v.trim().is_empty()));
-            let no_proxy = std::env::var("NO_PROXY")
+            let proxy = protocol_proxy_from_env(https, |key| std::env::var(key).ok());
+            let env_no_proxy = std::env::var("NO_PROXY")
                 .or_else(|_| std::env::var("no_proxy"))
                 .unwrap_or_default();
+            let settings_no_proxy = settings.no_proxy.trim();
+            let no_proxy = match (env_no_proxy.trim().is_empty(), settings_no_proxy.is_empty()) {
+                (true, _) => settings_no_proxy.to_owned(),
+                (false, true) => env_no_proxy,
+                (false, false) => format!("{env_no_proxy},{settings_no_proxy}"),
+            };
             match proxy {
                 Some(proxy) => (proxy, no_proxy),
                 None => return Ok(None),
@@ -140,6 +139,18 @@ fn resolve_proxy(
         port: proxy_port,
         auth,
     }))
+}
+
+/// Picks the proxy for the target protocol: `HTTP(S)_PROXY` first, then `ALL_PROXY`.
+fn protocol_proxy_from_env(https: bool, lookup: impl Fn(&str) -> Option<String>) -> Option<String> {
+    let protocol = if https {
+        ["HTTPS_PROXY", "https_proxy"]
+    } else {
+        ["HTTP_PROXY", "http_proxy"]
+    };
+    [protocol[0], protocol[1], "ALL_PROXY", "all_proxy"]
+        .into_iter()
+        .find_map(|key| lookup(key).filter(|value| !value.trim().is_empty()))
 }
 
 fn matches_no_proxy(list: &str, host: &str, port: u16) -> bool {
@@ -289,6 +300,26 @@ impl Service<Uri> for RoutingConnector {
 }
 
 pub(crate) fn build_client(settings: &AppSettings) -> Result<Client, String> {
+    // Reuse a pooled client across requests until connection-relevant settings change.
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(String, Client)>>> =
+        std::sync::OnceLock::new();
+    let key = format!(
+        "{:?}|{}|{}|{}|{}|{}|{}",
+        settings.proxy_mode,
+        settings.proxy_url,
+        settings.no_proxy,
+        settings.ignore_ssl_errors,
+        settings.client_cert_path,
+        settings.client_key_path,
+        settings.connect_timeout_secs,
+    );
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = cache.lock()
+        && let Some((cached_key, client)) = guard.as_ref()
+        && *cached_key == key
+    {
+        return Ok(client.clone());
+    }
     let cert_path = if settings.client_cert_path.is_empty() {
         None
     } else {
@@ -311,12 +342,33 @@ pub(crate) fn build_client(settings: &AppSettings) -> Result<Client, String> {
     );
     let mut builder = HyperClient::builder(TokioExecutor::new());
     builder.pool_idle_timeout(Duration::from_secs(10));
-    Ok(builder.build(connector))
+    let client = builder.build(connector);
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((key, client.clone()));
+    }
+    Ok(client)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn protocol_specific_proxy_takes_precedence_over_all_proxy() {
+        let lookup = |key: &str| match key {
+            "ALL_PROXY" => Some("socks5://127.0.0.1:1080".to_owned()),
+            "HTTP_PROXY" => Some("http://127.0.0.1:8080".to_owned()),
+            _ => None,
+        };
+        assert_eq!(
+            protocol_proxy_from_env(false, lookup).as_deref(),
+            Some("http://127.0.0.1:8080")
+        );
+        assert_eq!(
+            protocol_proxy_from_env(true, lookup).as_deref(),
+            Some("socks5://127.0.0.1:1080")
+        );
+    }
 
     #[test]
     fn no_proxy_matches_hosts_and_ports() {

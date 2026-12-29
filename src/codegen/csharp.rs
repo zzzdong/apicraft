@@ -26,6 +26,12 @@ pub(super) fn generate_csharp(spec: &RequestSpec, vars: &[(String, String)]) -> 
     let mut body_lines: Vec<String> = Vec::new();
     let content_expr = csharp_content_expr(spec, vars, &mut imports, &mut body_lines);
 
+    let explicit_content_type = spec
+        .headers
+        .iter()
+        .filter(|h| h.is_named() && h.name.trim().eq_ignore_ascii_case("content-type"))
+        .map(|h| substitute_variables(h.value.trim(), vars))
+        .next();
     let mut lines = Vec::new();
     for import in &imports {
         lines.push(format!("using {import};"));
@@ -53,6 +59,13 @@ pub(super) fn generate_csharp(spec: &RequestSpec, vars: &[(String, String)]) -> 
     if let Some(expr) = content_expr {
         lines.extend(body_lines.iter().map(|line| format!("        {line}")));
         lines.push(format!("        request.Content = {expr};"));
+        if let Some(content_type) = &explicit_content_type {
+            lines.push("        request.Content!.Headers.Remove(\"Content-Type\");".to_owned());
+            lines.push(format!(
+                "        request.Content!.Headers.TryAddWithoutValidation(\"Content-Type\", \"{}\");",
+                cs_escape(content_type)
+            ));
+        }
     }
     lines.push("        using var response = await client.SendAsync(request);".to_owned());
     lines.push("        string body = await response.Content.ReadAsStringAsync();".to_owned());

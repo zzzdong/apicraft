@@ -19,7 +19,7 @@ mod swift;
 
 use serde::{Deserialize, Serialize};
 
-use crate::state::{KvPair, PostmanState, RequestSpec, http::substitute_variables};
+use crate::state::{BodyType, KvPair, PostmanState, RequestSpec, http::substitute_variables};
 
 /// Target language for code generation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -189,7 +189,8 @@ pub(super) fn compiled_headers(
     spec: &RequestSpec,
     vars: &[(String, String)],
 ) -> Vec<(String, String)> {
-    spec.resolve_headers_and_url(vars, None)
+    let mut headers = spec
+        .resolve_headers_and_url(vars, None)
         .map(|head| head.headers)
         .unwrap_or_else(|_| {
             spec.headers
@@ -202,7 +203,25 @@ pub(super) fn compiled_headers(
                     )
                 })
                 .collect()
-        })
+        });
+    // Match the default Content-Type that `RequestSpec::compile_with_effects` adds on send.
+    // Multipart is excluded because generated multipart snippets construct their own boundary.
+    if spec.body_sends()
+        && spec.body_type != BodyType::MultipartForm
+        && !headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+    {
+        if let Some(content_type) = spec.body_type.content_type() {
+            headers.push(("Content-Type".to_owned(), content_type.to_owned()));
+        } else if spec.method.sends_body() {
+            headers.push((
+                "Content-Type".to_owned(),
+                "text/plain; charset=utf-8".to_owned(),
+            ));
+        }
+    }
+    headers
 }
 
 pub(super) fn compiled_url(spec: &RequestSpec, vars: &[(String, String)]) -> String {
@@ -495,5 +514,108 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn generated_snippets_include_default_content_type_without_explicit_header() {
+        let mut draft = RequestDraft::new("json", None);
+        draft.method = MethodChoice::Post;
+        draft.url = TextEdit::new("https://api.example.com/items");
+        draft.body_type = BodyType::Json;
+        draft.body = TextEdit::new("{\"a\":1}");
+        let spec = draft.to_spec();
+        for target in CodeGenTarget::ALL {
+            let code = generate_for(&spec, &[], target);
+            assert!(
+                code.contains("application/json"),
+                "missing default content type in {target:?}:\n{code}"
+            );
+        }
+    }
+
+    #[test]
+    fn go_snippets_avoid_unused_imports_and_body_redeclaration() {
+        let mut get = RequestDraft::new("get", None);
+        get.method = MethodChoice::Get;
+        get.url = TextEdit::new("https://api.example.com/items");
+        let code = generate_for(&get.to_spec(), &[], CodeGenTarget::Go);
+        assert!(
+            !code.contains("\"strings\""),
+            "GET snippet must not import unused strings:\n{code}"
+        );
+
+        let mut post = RequestDraft::new("post", None);
+        post.method = MethodChoice::Post;
+        post.url = TextEdit::new("https://api.example.com/items");
+        post.body_type = BodyType::Json;
+        post.body = TextEdit::new("{\"a\":1}");
+        let code = generate_for(&post.to_spec(), &[], CodeGenTarget::Go);
+        assert!(
+            !code.contains("body := strings.NewReader"),
+            "request body should not share the response `body` variable:\n{code}"
+        );
+        assert!(code.contains("bodyReader := strings.NewReader"), "{code}");
+        assert!(code.contains("body, _ := io.ReadAll(resp.Body)"), "{code}");
+    }
+
+    #[test]
+    fn go_multipart_snippet_uses_the_real_file_path_and_unique_variables() {
+        let mut draft = RequestDraft::new("upload", None);
+        draft.method = MethodChoice::Post;
+        draft.url = TextEdit::new("https://api.example.com/upload");
+        draft.body_type = BodyType::MultipartForm;
+        let mut file = HeaderRow::new("file", "");
+        file.is_file = true;
+        file.file_path = Some(std::path::PathBuf::from("/tmp/a.bin"));
+        let file2 = {
+            let mut f = file.clone();
+            f.name = TextEdit::new("file2");
+            f.file_path = Some(std::path::PathBuf::from("/tmp/b.bin"));
+            f
+        };
+        draft.params = vec![file, file2];
+        let code = generate_for(&draft.to_spec(), &[], CodeGenTarget::Go);
+        assert!(code.contains("os.Open(\"/tmp/a.bin\")"), "{code}");
+        assert!(code.contains("os.Open(\"/tmp/b.bin\")"), "{code}");
+        assert!(!code.contains("path/to/file"), "{code}");
+        assert!(code.contains("part0") && code.contains("part1"), "{code}");
+    }
+
+    #[test]
+    fn ruby_multipart_escapes_quotes_only_once() {
+        let mut draft = RequestDraft::new("upload", None);
+        draft.method = MethodChoice::Post;
+        draft.url = TextEdit::new("https://api.example.com/upload");
+        draft.body_type = BodyType::MultipartForm;
+        draft.params = vec![HeaderRow::new("a\"b", "say \"hi\"")];
+        let code = generate_for(&draft.to_spec(), &[], CodeGenTarget::Ruby);
+        assert!(
+            code.contains("name=\\\"a\\\"b\\\""),
+            "name should be escaped once:\n{code}"
+        );
+        assert!(
+            !code.contains("name=\\\"a\\\\\\\"b\\\""),
+            "name must not be double-escaped:\n{code}"
+        );
+        assert!(code.contains("say \\\"hi\\\""), "{code}");
+        assert!(!code.contains("say \\\\\\\"hi"), "{code}");
+    }
+
+    #[test]
+    fn csharp_preserves_explicit_custom_content_type() {
+        let mut draft = test_draft();
+        draft.headers = vec![
+            HeaderRow::new(
+                "Content-Type".to_owned(),
+                "application/vnd.api+json".to_owned(),
+            ),
+            HeaderRow::new("X-Trace".to_owned(), "1".to_owned()),
+        ];
+        let code = generate_for(&draft.to_spec(), &[], CodeGenTarget::CSharp);
+        assert!(code.contains("application/vnd.api+json"), "{code}");
+        assert!(
+            code.contains("request.Content!.Headers.TryAddWithoutValidation(\"Content-Type\""),
+            "custom content type must override StringContent's default:\n{code}"
+        );
     }
 }

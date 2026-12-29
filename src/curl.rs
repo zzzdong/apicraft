@@ -283,25 +283,36 @@ pub fn generate(spec: &RequestSpec, vars: &[(String, String)]) -> String {
                 url: crate::state::http::substitute_variables(&spec.url, vars),
                 effects: None,
             });
-    let headers = &head.headers;
+    let mut headers = head.headers;
+    let is_multipart = spec.body_sends() && spec.body_type == BodyType::MultipartForm;
+    if is_multipart {
+        // curl -F generates its own multipart Content-Type with the boundary.
+        headers.retain(|(name, _)| !name.eq_ignore_ascii_case("content-type"));
+    } else if spec.body_sends()
+        && !headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+    {
+        if let Some(content_type) = spec.body_type.content_type() {
+            headers.push(("Content-Type".to_owned(), content_type.to_owned()));
+        } else if spec.method.sends_body() {
+            headers.push((
+                "Content-Type".to_owned(),
+                "text/plain; charset=utf-8".to_owned(),
+            ));
+        }
+    }
     let url = &head.url;
     let mut parts = vec![
         "curl".to_owned(),
         "-X".to_owned(),
         spec.method.label().to_owned(),
     ];
-    let user_content_type = spec
-        .headers
-        .iter()
-        .any(|h| h.name.trim().eq_ignore_ascii_case("content-type"));
-    for (name, value) in headers {
-        if !user_content_type && name.eq_ignore_ascii_case("content-type") {
-            continue;
-        }
+    for (name, value) in &headers {
         parts.push("-H".to_owned());
         parts.push(quote(&format!("{name}: {value}")));
     }
-    if spec.body_sends() && spec.body_type == BodyType::MultipartForm {
+    if is_multipart {
         for param in spec.params.iter().filter(|p| p.is_named()) {
             let name = crate::state::http::substitute_variables(param.name.trim(), vars);
             let value = if param.is_file {
@@ -312,6 +323,11 @@ pub fn generate(spec: &RequestSpec, vars: &[(String, String)]) -> String {
                             let file_name =
                                 crate::state::http::substitute_variables(file_name, vars);
                             value.push_str(&format!(";filename={file_name}"));
+                        }
+                        if let Some(content_type) = &param.file_content_type {
+                            let content_type =
+                                crate::state::http::substitute_variables(content_type, vars);
+                            value.push_str(&format!(";type={content_type}"));
                         }
                         value
                     }
@@ -533,6 +549,7 @@ mod tests {
             name: "avatar".to_owned(),
             is_file: true,
             file_path: Some(std::path::PathBuf::from("/tmp/a.png")),
+            file_content_type: Some("image/png".to_owned()),
             ..KvPair::default()
         };
         draft.params = vec![crate::state::HeaderRow::new("user", "alice"), file.into()];
@@ -541,6 +558,10 @@ mod tests {
         assert_eq!(reimported.body_type, BodyType::MultipartForm);
         assert_eq!(reimported.form_params.len(), 2);
         assert!(reimported.form_params[1].is_file);
+        assert_eq!(
+            reimported.form_params[1].file_content_type.as_deref(),
+            Some("image/png")
+        );
     }
 
     #[test]
@@ -556,6 +577,12 @@ mod tests {
         assert_eq!(parsed.method, Some(MethodChoice::Post));
         assert_eq!(parsed.url, draft.url.text);
         assert_eq!(parsed.body, draft.body.text);
-        assert_eq!(parsed.headers, vec![("X-One".into(), "it's ok".into())]);
+        assert_eq!(
+            parsed.headers,
+            vec![
+                ("X-One".into(), "it's ok".into()),
+                ("Content-Type".into(), "text/plain; charset=utf-8".into()),
+            ]
+        );
     }
 }

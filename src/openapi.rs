@@ -624,6 +624,53 @@ fn operation_request(
     OpenApiRequest { name, spec, tags }
 }
 
+/// Converts a YAML value into JSON, stringifying non-string mapping keys (e.g. unquoted
+/// response status codes like `200:`) instead of failing the whole import.
+fn yaml_to_json(value: serde_yaml::Value) -> Result<Value, String> {
+    Ok(match value {
+        serde_yaml::Value::Null => Value::Null,
+        serde_yaml::Value::Bool(flag) => Value::Bool(flag),
+        serde_yaml::Value::Number(number) => {
+            if let Some(value) = number.as_i64() {
+                Value::from(value)
+            } else if let Some(value) = number.as_u64() {
+                Value::from(value)
+            } else if let Some(value) = number.as_f64() {
+                serde_json::Number::from_f64(value)
+                    .map(Value::Number)
+                    .unwrap_or(Value::Null)
+            } else {
+                Value::String(number.to_string())
+            }
+        }
+        serde_yaml::Value::String(text) => Value::String(text),
+        serde_yaml::Value::Sequence(items) => Value::Array(
+            items
+                .into_iter()
+                .map(yaml_to_json)
+                .collect::<Result<Vec<_>, _>>()?,
+        ),
+        serde_yaml::Value::Mapping(mapping) => {
+            let mut object = Map::new();
+            for (key, item) in mapping {
+                let key = match key {
+                    serde_yaml::Value::String(text) => text,
+                    serde_yaml::Value::Number(number) => number.to_string(),
+                    serde_yaml::Value::Bool(flag) => flag.to_string(),
+                    serde_yaml::Value::Null => "null".to_owned(),
+                    other => serde_yaml::to_string(&other)
+                        .map_err(|err| format!("Invalid OpenAPI YAML key: {err}"))?
+                        .trim()
+                        .to_owned(),
+                };
+                object.insert(key, yaml_to_json(item)?);
+            }
+            Value::Object(object)
+        }
+        serde_yaml::Value::Tagged(tagged) => yaml_to_json(tagged.value)?,
+    })
+}
+
 /// Parse an OpenAPI 3.x or Swagger 2.0 document from JSON or YAML text.
 pub fn parse_openapi(text: &str) -> Result<ParsedOpenApi, String> {
     let trimmed = text.trim();
@@ -632,7 +679,7 @@ pub fn parse_openapi(text: &str) -> Result<ParsedOpenApi, String> {
     } else {
         let yaml: serde_yaml::Value =
             serde_yaml::from_str(trimmed).map_err(|err| format!("Invalid OpenAPI YAML: {err}"))?;
-        serde_json::to_value(yaml).map_err(|err| format!("Invalid OpenAPI YAML: {err}"))?
+        yaml_to_json(yaml).map_err(|err| format!("Invalid OpenAPI YAML: {err}"))?
     };
     if document.get("openapi").is_none() && document.get("swagger").is_none() {
         return Err("Document is neither OpenAPI 3.x nor Swagger 2.0.".to_owned());
@@ -926,6 +973,28 @@ paths:
             parsed.base_url.as_deref(),
             Some("https://api.example.com/v1")
         );
+    }
+
+    #[test]
+    fn parse_openapi_yaml_tolerates_numeric_status_code_keys() {
+        let yaml = r#"
+openapi: 3.0.0
+info:
+  title: Numeric Keys
+  version: 1.0
+servers:
+  - url: https://api.example.com
+paths:
+  /health:
+    get:
+      operationId: health
+      responses:
+        200:
+          description: OK
+"#;
+        let parsed = parse_openapi(yaml).expect("numeric status keys parse");
+        assert_eq!(parsed.requests.len(), 1);
+        assert_eq!(parsed.requests[0].name, "health");
     }
 
     #[test]

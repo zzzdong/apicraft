@@ -10,6 +10,69 @@ use crate::state::{
     PostmanState, RequestDraft, RequestSpec, RequestTab, ResponseVariableSpec, TreeNode, Workspace,
 };
 
+/// Accepts string, number, boolean or null values from Postman exports as text.
+fn deserialize_lenient_text<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match value {
+        None | Some(serde_json::Value::Null) => String::new(),
+        Some(serde_json::Value::String(text)) => text,
+        Some(other) => other.to_string(),
+    })
+}
+
+fn deserialize_lenient_vec<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Ok(Option::<Vec<T>>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged)]
+enum StringOrList {
+    String(String),
+    List(Vec<String>),
+}
+
+impl Default for StringOrList {
+    fn default() -> Self {
+        Self::List(Vec::new())
+    }
+}
+
+impl StringOrList {
+    fn into_host(self) -> String {
+        match self {
+            Self::String(text) => text,
+            Self::List(items) => items.join("."),
+        }
+    }
+
+    fn into_path(self) -> String {
+        match self {
+            Self::String(text) => text,
+            Self::List(items) => items.join("/"),
+        }
+    }
+}
+
+fn description_text(value: Option<serde_json::Value>) -> String {
+    match value {
+        Some(serde_json::Value::String(text)) => text,
+        Some(serde_json::Value::Object(object)) => object
+            .get("content")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        Some(other) => other.to_string(),
+        None => String::new(),
+    }
+}
+
 /// A parsed Postman collection item (folder or request).
 #[derive(Clone, Debug)]
 pub enum PostmanItem {
@@ -29,16 +92,16 @@ pub struct ParsedPostman {
 #[derive(Clone, Debug, Deserialize)]
 struct PostmanCollection {
     info: PostmanInfo,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_lenient_vec")]
     item: Vec<PostmanItemRaw>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_lenient_vec")]
     variable: Vec<PostmanVariable>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
 struct PostmanVariable {
     key: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_lenient_text")]
     value: String,
     #[serde(default)]
     disabled: bool,
@@ -53,8 +116,9 @@ struct PostmanInfo {
 #[derive(Clone, Debug, Deserialize)]
 struct PostmanItemRaw {
     name: String,
+    #[serde(default, deserialize_with = "deserialize_lenient_vec")]
+    item: Vec<PostmanItemRaw>,
     #[serde(default)]
-    item: Option<Vec<PostmanItemRaw>>,
     request: Option<PostmanRequestRaw>,
 }
 
@@ -68,7 +132,7 @@ enum PostmanRequestRaw {
 #[derive(Clone, Debug, Deserialize)]
 struct PostmanRequestObject {
     method: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_lenient_vec")]
     header: Vec<PostmanHeader>,
     url: Option<PostmanUrl>,
     #[serde(default)]
@@ -76,12 +140,13 @@ struct PostmanRequestObject {
     #[serde(default)]
     auth: Option<PostmanAuth>,
     #[serde(default)]
-    description: Option<String>,
+    description: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
 struct PostmanHeader {
     key: String,
+    #[serde(default, deserialize_with = "deserialize_lenient_text")]
     value: String,
     #[serde(default)]
     disabled: bool,
@@ -98,16 +163,17 @@ enum PostmanUrl {
 struct PostmanUrlObject {
     raw: Option<String>,
     #[serde(default)]
-    host: Vec<String>,
+    host: StringOrList,
     #[serde(default)]
-    path: Vec<String>,
-    #[serde(default)]
+    path: StringOrList,
+    #[serde(default, deserialize_with = "deserialize_lenient_vec")]
     query: Vec<PostmanQueryParam>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
 struct PostmanQueryParam {
     key: String,
+    #[serde(default, deserialize_with = "deserialize_lenient_text")]
     value: String,
     #[serde(default)]
     disabled: bool,
@@ -119,9 +185,9 @@ struct PostmanBody {
     raw: Option<String>,
     #[serde(default)]
     options: Option<PostmanBodyOptions>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_lenient_vec")]
     urlencoded: Vec<PostmanKv>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_lenient_vec")]
     formdata: Vec<PostmanKv>,
 }
 
@@ -140,7 +206,7 @@ struct PostmanBodyRawOptions {
 #[derive(Clone, Debug, Deserialize)]
 struct PostmanKv {
     key: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_lenient_text")]
     value: String,
     #[serde(default)]
     disabled: bool,
@@ -154,13 +220,13 @@ struct PostmanKv {
 struct PostmanAuth {
     #[serde(rename = "type")]
     auth_type: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_lenient_vec")]
     basic: Vec<PostmanKv>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_lenient_vec")]
     bearer: Vec<PostmanKv>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_lenient_vec")]
     apikey: Vec<PostmanKv>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_lenient_vec")]
     digest: Vec<PostmanKv>,
 }
 
@@ -192,13 +258,11 @@ fn convert_items(raw_items: Vec<PostmanItemRaw>) -> Vec<PostmanItem> {
 
 /// Convert a raw Postman item into a parsed item (folder or request).
 fn convert_item(raw: PostmanItemRaw) -> Option<PostmanItem> {
-    if let Some(children) = raw.item {
-        Some(PostmanItem::Folder(raw.name, convert_items(children)))
-    } else {
-        let request = raw.request?;
-        Some(PostmanItem::Request(Box::new(convert_request(
+    match raw.request {
+        Some(request) => Some(PostmanItem::Request(Box::new(convert_request(
             request, raw.name,
-        ))))
+        )))),
+        None => Some(PostmanItem::Folder(raw.name, convert_items(raw.item))),
     }
 }
 
@@ -256,11 +320,14 @@ fn convert_request(raw: PostmanRequestRaw, name: String) -> RequestSpec {
                 _ => (String::new(), Vec::new()),
             };
             if base.is_empty() {
-                let host = obj.host.join(".");
-                let path = if obj.path.is_empty() {
+                let host = obj.host.into_host();
+                let path = obj.path.into_path();
+                let path = if path.is_empty() {
                     "/".to_owned()
+                } else if path.starts_with('/') {
+                    path
                 } else {
-                    format!("/{}", obj.path.join("/"))
+                    format!("/{path}")
                 };
                 base = format!("{host}{path}");
             }
@@ -354,7 +421,7 @@ fn convert_request(raw: PostmanRequestRaw, name: String) -> RequestSpec {
         params,
         body_type,
         body,
-        description: description.unwrap_or_default(),
+        description: description_text(description),
         tags: Vec::new(),
         auth: convert_auth(auth),
         script_enabled: false,
@@ -538,18 +605,21 @@ fn export_node(node: &TreeNode) -> serde_json::Value {
 }
 
 fn export_url(spec: &RequestSpec) -> serde_json::Value {
+    let trimmed = spec.url.trim();
+    let (_, inline_pairs) = crate::state::http::take_query_params_from_url(trimmed);
     let query: Vec<&KvPair> = spec.query_params.iter().filter(|p| p.is_named()).collect();
-    let pairs: Vec<(String, String)> = query
+    let param_pairs: Vec<(String, String)> = query
         .iter()
         .map(|p| (p.name.trim().to_owned(), p.value.clone()))
         .collect();
-    let raw = crate::state::http::append_query(spec.url.trim(), &pairs);
-    let query_json: Vec<serde_json::Value> = query
-        .iter()
-        .map(|p| {
+    let raw = crate::state::http::append_query(trimmed, &param_pairs);
+    let query_json: Vec<serde_json::Value> = inline_pairs
+        .into_iter()
+        .chain(param_pairs)
+        .map(|(name, value)| {
             serde_json::json!({
-                "key": p.name.trim(),
-                "value": p.value,
+                "key": name,
+                "value": value,
             })
         })
         .collect();
@@ -558,18 +628,47 @@ fn export_url(spec: &RequestSpec) -> serde_json::Value {
         "query": query_json,
     });
     if let Some((_, rest)) = raw.split_once("://") {
-        let (authority, path_and_query) = rest.split_once('/').unwrap_or((rest, ""));
-        if let Some((host, port)) = authority.split_once(':') {
-            url["host"] = serde_json::json!(host.split('.').collect::<Vec<_>>());
-            url["port"] = serde_json::json!(port);
-        } else if !authority.is_empty() && !authority.contains("{{") {
-            url["host"] = serde_json::json!(authority.split('.').collect::<Vec<_>>());
+        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let authority = &rest[..authority_end];
+        let host_port = authority
+            .rsplit_once('@')
+            .map(|(_, host_port)| host_port)
+            .unwrap_or(authority);
+        let (host, port) = if let Some(inner) = host_port.strip_prefix('[') {
+            match inner.split_once(']') {
+                Some((addr, tail)) => (
+                    format!("[{addr}]"),
+                    tail.strip_prefix(':').filter(|p| !p.is_empty()),
+                ),
+                None => (host_port.to_owned(), None),
+            }
+        } else if let Some((host, port)) = host_port.rsplit_once(':')
+            && !host.contains(':')
+            && !port.is_empty()
+        {
+            (host.to_owned(), Some(port))
+        } else {
+            (host_port.to_owned(), None)
+        };
+        if !host.is_empty() && !host.contains("{{") {
+            url["host"] = if host.starts_with('[') {
+                serde_json::json!([host])
+            } else {
+                serde_json::json!(host.split('.').collect::<Vec<_>>())
+            };
         }
-        if !path_and_query.is_empty() {
-            let path = path_and_query
-                .split(['?', '#'])
-                .next()
-                .unwrap_or("")
+        if let Some(port) = port
+            && !port.contains("{{")
+        {
+            url["port"] = serde_json::json!(port);
+        }
+        let path_part = rest[authority_end..]
+            .split(['?', '#'])
+            .next()
+            .unwrap_or("")
+            .trim_start_matches('/');
+        if !path_part.is_empty() {
+            let path = path_part
                 .split('/')
                 .filter(|segment| !segment.is_empty())
                 .collect::<Vec<_>>();
@@ -722,6 +821,73 @@ mod tests {
         assert_eq!(url["query"][0]["key"], "q");
         assert_eq!(url["query"][0]["value"], "a b&c");
         assert_eq!(url["path"], serde_json::json!(["items"]));
+    }
+
+    #[test]
+    fn export_preserves_inline_url_query_parameters() {
+        let mut draft = RequestDraft::new("Search", None);
+        draft.url = rune::TextEdit::new("https://api.test/items?keep=1#frag");
+        draft.query_params = vec![crate::state::HeaderRow::new("q", "a b")];
+        let url = export_url(&draft.to_spec());
+        assert_eq!(url["raw"], "https://api.test/items?keep=1&q=a%20b#frag");
+        let keys: Vec<&str> = url["query"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["key"].as_str().unwrap())
+            .collect();
+        assert_eq!(keys, vec!["keep", "q"]);
+    }
+
+    #[test]
+    fn export_url_handles_ipv6_hosts_and_ports() {
+        let mut draft = RequestDraft::new("IPv6", None);
+        draft.url = rune::TextEdit::new("http://[::1]:8080/api?x=1");
+        let url = export_url(&draft.to_spec());
+        assert_eq!(url["host"], serde_json::json!(["[::1]"]));
+        assert_eq!(url["port"], "8080");
+        assert_eq!(url["path"], serde_json::json!(["api"]));
+    }
+
+    #[test]
+    fn parse_postman_accepts_string_url_parts_object_description_and_null_values() {
+        let json = r#"
+{
+  "info": { "name": "Loose", "schema": "v2.1" },
+  "item": [
+    {
+      "name": "Loose request",
+      "request": {
+        "method": "POST",
+        "url": { "host": "api.example.com", "path": "/v1/loose" },
+        "description": { "content": "Docs", "type": "text/plain" },
+        "header": [
+          { "key": "X-Empty", "value": null },
+          { "key": "X-Num", "value": 7 }
+        ],
+        "body": {
+          "mode": "urlencoded",
+          "urlencoded": [
+            { "key": "a", "value": null },
+            { "key": "b", "value": true }
+          ]
+        }
+      }
+    }
+  ]
+}
+"#;
+        let parsed = parse_postman_collection(json).expect("lenient postman parse");
+        let PostmanItem::Request(spec) = &parsed.items[0] else {
+            panic!("expected request");
+        };
+        assert_eq!(spec.url, "api.example.com/v1/loose");
+        assert_eq!(spec.description, "Docs");
+        assert_eq!(spec.headers[0].value, "");
+        assert_eq!(spec.headers[1].value, "7");
+        assert_eq!(spec.body_type, BodyType::UrlEncoded);
+        assert_eq!(spec.params[0].value, "");
+        assert_eq!(spec.params[1].value, "true");
     }
 
     #[test]

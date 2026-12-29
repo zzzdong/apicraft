@@ -153,6 +153,26 @@ pub(crate) fn insert_node_before(
 }
 
 /// Returns true when `descendant` is nested inside the folder `ancestor` (directly or transitively).
+/// Returns the id of the folder directly containing `id` (at any nesting depth).
+pub(crate) fn containing_folder(nodes: &[TreeNode], id: u64) -> Option<u64> {
+    for node in nodes {
+        if let TreeNode::Folder {
+            id: folder_id,
+            children,
+            ..
+        } = node
+        {
+            if children.iter().any(|child| child.id() == id) {
+                return Some(*folder_id);
+            }
+            if let Some(found) = containing_folder(children, id) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
 pub(crate) fn is_descendant(nodes: &[TreeNode], ancestor: u64, descendant: u64) -> bool {
     let Some(TreeNode::Folder { children, .. }) = find_node(nodes, ancestor) else {
         return false;

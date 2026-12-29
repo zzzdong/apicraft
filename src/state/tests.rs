@@ -243,6 +243,136 @@ fn clone_node_copies_requests_and_folders_with_new_ids() {
 }
 
 #[test]
+fn deleting_the_only_workspace_replaces_it_without_panicking() {
+    let mut state = PostmanState::default();
+    let only = state.active_workspace_id;
+    assert!(
+        state.active_environment_id.is_some(),
+        "starter workspace has an active environment"
+    );
+    state.delete_workspace(only);
+    assert_eq!(state.workspaces.len(), 1);
+    assert_eq!(state.active_workspace().name, "Default");
+    assert!(!state.open_tabs.is_empty());
+    assert!(state.active_draft().is_some());
+}
+
+#[test]
+fn deleting_an_active_workspace_with_environment_switches_to_another() {
+    let mut state = PostmanState::default();
+    let first = state.active_workspace_id;
+    state.new_workspace("Second".to_owned());
+    let second = state.active_workspace_id;
+    assert_ne!(second, first);
+    state.new_environment("Prod".to_owned());
+    assert_eq!(state.active_workspace_id, second);
+    state.delete_workspace(second);
+    assert_eq!(state.workspaces.len(), 1);
+    assert_eq!(state.active_workspace_id, first);
+    assert!(state.active_draft().is_some());
+}
+
+#[test]
+fn containing_folder_finds_the_immediate_parent() {
+    let state = PostmanState::default();
+    let folder_id = state.active_workspace().tree[0].id();
+    let request_id = state.request_id_named("Get hello").unwrap();
+    assert_eq!(
+        crate::state::tree::containing_folder(&state.active_workspace().tree, request_id),
+        Some(folder_id)
+    );
+    assert_eq!(
+        crate::state::tree::containing_folder(&state.active_workspace().tree, folder_id),
+        None
+    );
+}
+
+#[test]
+fn cookie_path_domain_and_secure_rules() {
+    let parsed = Cookie::parse(
+        "theme=dark; Path=/api; Domain=Example.COM",
+        "https://example.com/api/login",
+    )
+    .expect("domain attribute is case-insensitive");
+    assert_eq!(parsed.domain, "example.com");
+    let mut jar = CookieJar::default();
+    jar.set_cookie(parsed);
+    assert_eq!(
+        jar.cookie_header("example.com", "/api", true),
+        Some("theme=dark".to_owned()),
+        "cookie path matches the exact request path"
+    );
+    assert_eq!(
+        jar.cookie_header("example.com", "/api/", true),
+        Some("theme=dark".to_owned())
+    );
+    assert_eq!(jar.cookie_header("example.com", "/apix", true), None);
+
+    assert!(
+        Cookie::parse("sid=1; Secure", "http://example.com/").is_none(),
+        "Secure cookies from insecure origins are rejected"
+    );
+    assert!(Cookie::parse("sid=1; Secure", "https://example.com/").is_some());
+
+    jar.set_cookie(Cookie::parse("old=1; Max-Age=3600", "https://example.com/").unwrap());
+    jar.set_cookie(Cookie::parse("old=1; Max-Age=0", "https://example.com/").unwrap());
+    assert!(
+        jar.cookies.iter().all(|cookie| cookie.name != "old"),
+        "expired cookies are evicted"
+    );
+}
+
+#[test]
+fn replay_history_restores_auth_tests_description_and_variables() {
+    let mut state = PostmanState::default();
+    let mut entry = RequestHistoryEntry::new(
+        1,
+        "POST".to_owned(),
+        "https://api.test/x".to_owned(),
+        200,
+        "OK".to_owned(),
+        1,
+        String::new(),
+        Vec::new(),
+    );
+    entry.request = Some(HistoryRequest {
+        method: "POST".to_owned(),
+        url: "https://api.test/x".to_owned(),
+        headers: Vec::new(),
+        query_params: Vec::new(),
+        body_type: BodyType::Json,
+        body: "{}".to_owned(),
+        params: Vec::new(),
+        auth: Some(AuthSpec {
+            auth_type: AuthType::BearerToken,
+            token: "tok".to_owned(),
+            ..AuthSpec::default()
+        }),
+        description: Some("Docs".to_owned()),
+        tags: Some(vec!["billing".to_owned()]),
+        tests_enabled: Some(true),
+        tests: Some("pm.assert(true, \"ok\");".to_owned()),
+        response_variables: Some(vec![ResponseVariableSpec {
+            name: "id".to_owned(),
+            source: ResponseVariableSource::JsonPath,
+            expression: "$.id".to_owned(),
+        }]),
+    });
+    state.history.push(entry);
+    state.replay_history_entry(1);
+    let draft = state.active_draft().expect("active draft");
+    assert_eq!(draft.auth.auth_type, AuthType::BearerToken);
+    assert_eq!(draft.auth.token.text, "tok");
+    assert_eq!(draft.description.text, "Docs");
+    assert_eq!(draft.tags.len(), 1);
+    assert_eq!(draft.tags[0].text, "billing");
+    assert!(draft.tests_enabled);
+    assert_eq!(draft.tests.text, "pm.assert(true, \"ok\");");
+    assert_eq!(draft.response_variables.len(), 1);
+    assert_eq!(draft.variable_pickers.len(), 1);
+}
+
+#[test]
 fn deleting_a_request_cancels_its_in_flight_token() {
     let mut state = PostmanState::default();
     let post_id = state.request_id_named("Post echo").expect("post request");

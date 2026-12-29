@@ -864,11 +864,7 @@ pub(crate) fn response_panel(s: &PostmanState, p: Paint, _layer: &mut Vec<El>) -
         );
         if matches!(active_tab, ResponseTab::Formatted | ResponseTab::Raw) {
             let source_file = response.body_file.clone();
-            let inline_text = if active_tab == ResponseTab::Raw {
-                raw_body.clone()
-            } else {
-                formatted_body.clone()
-            };
+            let inline_text = raw_body.clone();
             toolbar.push(
                 icon_btn(
                     &icons::DOWNLOAD,

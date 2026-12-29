@@ -155,11 +155,12 @@ fn setup(s: &mut PostmanState, waker: rune::Waker) {
 }
 
 fn poll(s: &mut PostmanState, now: f64, tx: &mut Tx) -> bool {
-    let changed = s.poll_all(tx);
+    let mut changed = s.poll_all(tx);
     s.maybe_auto_save(now);
     // Sync theme setting to PostmanState.dark for Paint.
     if s.dark != s.settings.dark_mode {
         s.dark = s.settings.dark_mode;
+        changed = true;
     }
     changed
 }

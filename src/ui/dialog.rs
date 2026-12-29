@@ -744,8 +744,8 @@ fn cookies_panel(s: &PostmanState, p: Paint) -> El {
                 if cookie.http_only {
                     flags.push("HttpOnly".to_owned());
                 }
-                if let Some(max_age) = cookie.max_age {
-                    flags.push(format!("Max-Age={max_age}"));
+                if let Some(remaining) = cookie.remaining_secs() {
+                    flags.push(format!("Expires in {remaining}s"));
                 }
                 let flags_text = flags.join(" · ");
                 row()

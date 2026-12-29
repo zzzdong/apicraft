@@ -25,7 +25,7 @@ fn multipart_body(spec: &RequestSpec, vars: &[(String, String)], boundary: &str)
         if !param.is_named() {
             continue;
         }
-        let name = rb_escape(&substitute_variables(param.name.trim(), vars));
+        let name = substitute_variables(param.name.trim(), vars);
         let mut chunk = format!("--{boundary}\r\n");
         if param.is_file
             && let Some(path) = &param.file_path
@@ -41,8 +41,7 @@ fn multipart_body(spec: &RequestSpec, vars: &[(String, String)], boundary: &str)
                 .as_deref()
                 .unwrap_or("application/octet-stream");
             chunk.push_str(&format!(
-                "Content-Disposition: form-data; name=\"{name}\"; filename=\"{}\"\r\nContent-Type: {content_type}\r\n\r\n",
-                rb_escape(&file_name)
+                "Content-Disposition: form-data; name=\"{name}\"; filename=\"{file_name}\"\r\nContent-Type: {content_type}\r\n\r\n"
             ));
             parts.push(format!("\"{}\"", rb_escape(&chunk)));
             parts.push(format!(
@@ -54,7 +53,7 @@ fn multipart_body(spec: &RequestSpec, vars: &[(String, String)], boundary: &str)
         }
         chunk.push_str(&format!(
             "Content-Disposition: form-data; name=\"{name}\"\r\n\r\n{}\r\n",
-            rb_escape(&substitute_variables(&param.value, vars))
+            substitute_variables(&param.value, vars)
         ));
         parts.push(format!("\"{}\"", rb_escape(&chunk)));
     }

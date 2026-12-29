@@ -7,18 +7,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 ## [Unreleased]
 
 ### Fixed
-- Query parameters are now inserted before URL fragments in compiled requests and Postman exports, and are percent-encoded in exported `raw` URLs.
+- Response bodies between 64 KiB and the in-memory limit are kept in full instead of being silently truncated to the 64 KiB preview; streamed responses still keep the full body in a temporary file. Temporary response files are also cleaned up after runner requests, Digest retries, write failures and on application exit.
+- Deleting the active workspace (including the last remaining workspace) no longer panics when an environment is selected.
+- Query parameters are now inserted before URL fragments in compiled requests and Postman exports, and are percent-encoded in exported `raw` URLs. Postman export also preserves inline URL query parameters and IPv6 hosts/ports, and import tolerates string `host`/`path`, object descriptions and null/numeric values.
 - Deleting a request or folder now cancels its in-flight transport token and cleans up streamed temporary response files; errors, resets and tab/workspace switches also clean up temporary files.
-- Cookies set during a collection run are merged back into the session cookie jar.
-- cURL import supports `-F`/`--form` (including `@file`, `;filename=` and `;type=`), so exported multipart cURL commands round-trip.
+- Cookies set during a collection run are merged back into the session cookie jar (including deletions); redirect responses store `Set-Cookie` with per-hop URL scoping, send matching cookies on later hops, and only forward credentials to the same origin (custom API key headers included).
+- Cookie matching follows RFC 6265 for exact `Path` matches, lowercases `Domain` attributes, rejects `Secure` cookies from insecure origins and evicts expired cookies.
+- Code generation now includes the default `Content-Type` that the request compiler adds on send; generated Go snippets import only what they use, avoid `body` redeclaration, and use the real multipart file paths; Ruby multipart escaping and C# custom `Content-Type` are fixed.
+- cURL import supports `-F`/`--form` (including `@file`, `;filename=` and `;type=`), so exported multipart cURL commands round-trip with file MIME types and without conflicting Content-Type headers.
 - Node.js, Swift and Kotlin code generation escapes quotes and multipart CRLF correctly; the Swift/Kotlin multipart heads no longer produce invalid syntax or double-escaped values.
-- Test scripts and response variable extraction read the full streamed body file (up to 16 MiB) instead of only the 64 KiB preview.
-- Redirect resolution normalizes `.`/`..` path segments, `NO_PROXY` handles bracketed IPv6 hosts with ports, and Digest challenge parsing tolerates commas inside quoted values.
+- Test scripts and response variable extraction read the full streamed body file (up to 16 MiB) instead of only the 64 KiB preview; JSON path extraction supports array indexes and scalar values.
+- Redirect resolution normalizes `.`/`..` path segments, `NO_PROXY` handles bracketed IPv6 hosts with ports, and Digest challenge parsing tolerates commas inside quoted values; Digest retries target the final redirected URL and method.
 - Multipart header fields and Digest authorization values strip CR/LF to prevent header injection; the import file picker callback no longer panics if the dialog changes while selecting a file.
-- Settings theme selector can return to `System`, cookie deletion targets cookie identity rather than a stale index, and history replay preserves multipart file fields (with backward-compatible loading of older history entries).
+- Settings theme selector can return to `System`, cookie deletion targets cookie identity rather than a stale index, history replay preserves multipart file fields, auth, tests, docs and response variables, and history snapshots capture the request state at send time.
+- OpenAPI YAML imports tolerate unquoted numeric keys (e.g. response status codes); proxy environment handling prefers `HTTP(S)_PROXY` over `ALL_PROXY` and honors the configured `NO_PROXY` list; HTTP clients are cached across requests until connection settings change.
 
 ### Technical notes
-- 153 unit and headless UI tests.
+- 173 unit and headless UI tests.
 
 ## [0.1.0] - 2026-12-28
 

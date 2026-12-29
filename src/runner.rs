@@ -7,11 +7,13 @@ use std::time::Instant;
 use rune::{Latest, Tx};
 use tokio_util::sync::CancellationToken;
 
-use crate::state::draft::build_digest_authorization;
-use crate::state::http::{execute_http, run_post_response_script, substitute_variables};
+use crate::state::draft::build_digest_retry;
+use crate::state::http::{
+    apply_set_cookies, execute_http, run_post_response_script, substitute_variables,
+};
 use crate::state::{
-    AppSettings, AuthType, Cookie, CookieJar, Dialog, PostmanState, RequestSpec,
-    ResponseVariableSpec, TestResult, TreeNode,
+    AppSettings, AuthType, CookieJar, Dialog, PostmanState, RequestSpec, ResponseVariableSpec,
+    TestResult, TreeNode,
 };
 
 /// Outcome of one request in a collection run.
@@ -41,6 +43,8 @@ pub struct RunSummary {
     pub results: Vec<RunResult>,
     pub duration_ms: u64,
     pub cancelled: bool,
+    /// Cookie jar snapshot from before the run, used to detect deletions when merging.
+    pub initial_cookies: CookieJar,
     /// Cookie jar produced by the run, merged back into the session when the run lands.
     pub cookies: CookieJar,
 }
@@ -82,6 +86,7 @@ pub fn run_requests(
     cancel: CancellationToken,
 ) -> RunSummary {
     let started = Instant::now();
+    let initial_cookies = cookie_jar.clone();
     let mut vars = env_vars;
     let mut results = Vec::with_capacity(requests.len());
     for (name, spec) in requests {
@@ -104,6 +109,7 @@ pub fn run_requests(
         results,
         duration_ms: started.elapsed().as_millis() as u64,
         cancelled: cancel.is_cancelled(),
+        initial_cookies,
         cookies: cookie_jar,
     }
 }
@@ -124,16 +130,7 @@ fn run_one(
         ..RunResult::default()
     };
 
-    let cookie_header = {
-        let resolved = substitute_variables(spec.url.trim(), vars);
-        resolved.parse::<::http::Uri>().ok().and_then(|uri| {
-            let host = uri.host()?;
-            let secure = uri.scheme() == Some(&::http::uri::Scheme::HTTPS);
-            cookie_jar.cookie_header(host, uri.path(), secure)
-        })
-    };
-
-    let (compiled, _effects) = match spec.compile_with_effects(vars, cookie_header.as_deref()) {
+    let (compiled, _effects) = match spec.compile_with_effects(vars, None) {
         Ok(compiled) => compiled,
         Err(err) => {
             result.error = Some(err.message().to_owned());
@@ -143,47 +140,47 @@ fn run_one(
     };
     result.url = compiled.url.clone();
 
-    let mut outcome = execute_http(compiled.clone(), settings.clone(), cancel.clone());
-    if let Ok(ref response) = outcome
-        && response.status == 401
+    let mut outcome = execute_http(
+        compiled.clone(),
+        settings.clone(),
+        cancel.clone(),
+        Some(cookie_jar.clone()),
+    );
+    let mut first_cookies: Vec<(String, String)> = Vec::new();
+    if let Ok(outcome_ref) = &outcome
+        && outcome_ref.response.status == 401
         && spec.auth.auth_type == AuthType::DigestAuth
-        && let Some(header) = {
-            let username = substitute_variables(&spec.auth.username, vars);
-            let password = substitute_variables(&spec.auth.password, vars);
-            (!username.is_empty() && !password.is_empty()).then(|| {
-                build_digest_authorization(
-                    &response.headers,
-                    &compiled.method,
-                    &compiled.url,
-                    &username,
-                    &password,
-                )
-                .unwrap_or_default()
-            })
-        }
-        && !header.is_empty()
     {
-        let mut retry = compiled;
-        crate::state::http::set_header(&mut retry.headers, "Authorization".to_owned(), header);
-        outcome = execute_http(retry, settings.clone(), cancel);
+        let username = substitute_variables(&spec.auth.username, vars);
+        let password = substitute_variables(&spec.auth.password, vars);
+        if let Some(retry) = (!username.is_empty() && !password.is_empty())
+            .then(|| build_digest_retry(&compiled, outcome_ref, &username, &password))
+            .flatten()
+        {
+            first_cookies = outcome_ref.set_cookies.clone();
+            if let Some(path) = &outcome_ref.response.body_file {
+                std::fs::remove_file(path).ok();
+            }
+            let mut retry_jar = cookie_jar.clone();
+            apply_set_cookies(&mut retry_jar, &first_cookies);
+            outcome = execute_http(retry, settings.clone(), cancel, Some(retry_jar)).map(
+                |mut outcome| {
+                    let mut cookies = first_cookies.clone();
+                    cookies.extend(outcome.set_cookies);
+                    outcome.set_cookies = cookies;
+                    outcome
+                },
+            );
+        }
     }
 
     match outcome {
-        Ok(response) => {
+        Ok(outcome) => {
+            let response = outcome.response;
+            apply_set_cookies(cookie_jar, &outcome.set_cookies);
             result.status = Some(response.status);
             result.final_url = response.final_url.clone();
             result.bytes_received = response.bytes_received;
-            let scope_url = response
-                .final_url
-                .clone()
-                .unwrap_or_else(|| result.url.clone());
-            for (header_name, value) in &response.headers {
-                if header_name.eq_ignore_ascii_case("set-cookie")
-                    && let Some(cookie) = Cookie::parse(value, &scope_url)
-                {
-                    cookie_jar.set_cookie(cookie);
-                }
-            }
             if spec.tests_enabled && !spec.tests.trim().is_empty() {
                 result.tests = run_post_response_script(
                     &spec.tests,
@@ -196,8 +193,14 @@ fn run_one(
             for variable in &spec.response_variables {
                 extract_into(variable, &response, vars);
             }
+            if let Some(path) = &response.body_file {
+                std::fs::remove_file(path).ok();
+            }
         }
-        Err(err) => result.error = Some(err),
+        Err(err) => {
+            apply_set_cookies(cookie_jar, &first_cookies);
+            result.error = Some(err);
+        }
     }
     result.duration_ms = started.elapsed().as_millis() as u64;
     result
@@ -234,6 +237,9 @@ impl PostmanState {
         let env_vars = self.active_environment_vars();
         let settings = self.settings.clone();
         let cookie_jar = self.cookie_jar.clone();
+        if let Some(previous) = &self.runner_cancel {
+            previous.cancel();
+        }
         let cancel = CancellationToken::new();
         self.runner_cancel = Some(cancel.clone());
         self.runner_running = true;
@@ -260,6 +266,22 @@ impl PostmanState {
         };
         self.runner_running = false;
         self.runner_cancel = None;
+        // Drop cookies deleted during the run (e.g. Max-Age=0) before merging updates.
+        let initial_cookies = summary.initial_cookies.cookies.clone();
+        for removed in &initial_cookies {
+            let still_present = summary.cookies.cookies.iter().any(|cookie| {
+                cookie.name == removed.name
+                    && cookie.domain == removed.domain
+                    && cookie.path == removed.path
+            });
+            if !still_present {
+                self.cookie_jar.cookies.retain(|cookie| {
+                    !(cookie.name == removed.name
+                        && cookie.domain == removed.domain
+                        && cookie.path == removed.path)
+                });
+            }
+        }
         for cookie in summary.cookies.cookies.clone() {
             self.cookie_jar.set_cookie(cookie);
         }

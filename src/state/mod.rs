@@ -3,7 +3,6 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use ::http::Uri;
 use anomaly_rune_ui::{MenuEntry, MenuState, PickerOption, PickerState};
 use rune::{TextEdit, Tx, Waker};
 
@@ -396,24 +395,9 @@ impl PostmanState {
             vars.extend(draft.extracted_variables.iter().cloned());
         }
         let settings = self.settings.clone();
-        // Compute cookie header before borrowing draft mutably, using the substituted URL.
-        let cookie_header = {
-            if let Some(draft) = self.active_draft() {
-                let url = crate::state::http::substitute_variables(&draft.url.text, &vars);
-                if let Ok(uri) = url.parse::<Uri>() {
-                    uri.host().and_then(|domain| {
-                        let secure = uri.scheme() == Some(&::http::uri::Scheme::HTTPS);
-                        self.cookie_jar.cookie_header(domain, uri.path(), secure)
-                    })
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        };
+        let cookie_jar = self.cookie_jar.clone();
         if let Some(draft) = self.active_draft_mut() {
-            draft.send(&vars, cookie_header, settings, tx);
+            draft.send(&vars, Some(cookie_jar), settings, tx);
         }
     }
 
@@ -432,18 +416,11 @@ impl PostmanState {
                     }
                     self.history.push(entry);
                 }
-                // Process Set-Cookie exactly once when a response lands, scoped to the final URL.
-                if let Some(response) = outcome.response {
-                    let url = response
-                        .final_url
-                        .clone()
-                        .unwrap_or_else(|| draft.url.text.clone());
-                    for (name, value) in &response.headers {
-                        if name.eq_ignore_ascii_case("set-cookie")
-                            && let Some(cookie) = Cookie::parse(value, &url)
-                        {
-                            self.cookie_jar.set_cookie(cookie);
-                        }
+                // Process every Set-Cookie seen during the request (including redirect hops),
+                // scoped to the URL of the response that set it.
+                for (url, value) in &outcome.cookies {
+                    if let Some(cookie) = Cookie::parse(value, url) {
+                        self.cookie_jar.set_cookie(cookie);
                     }
                 }
             });
@@ -631,6 +608,10 @@ impl PostmanState {
             }
         } else {
             self.workspaces.clear();
+            self.open_tabs.clear();
+            self.active_workspace_id = 0;
+            self.active_environment_id = None;
+            self.selected_node = None;
             self.new_workspace("Default".to_owned());
         }
     }
@@ -639,16 +620,23 @@ impl PostmanState {
         if id == self.active_workspace_id && !self.open_tabs.is_empty() {
             return;
         }
-        let prev_env_name = self
-            .active_environment_id
-            .and_then(|_id| self.active_environment().map(|e| e.name.clone()));
+        let Some(target_index) = self.workspaces.iter().position(|ws| ws.id == id) else {
+            return;
+        };
+        let prev_env_name = self.active_environment_id.and_then(|env_id| {
+            self.workspaces
+                .iter()
+                .find(|ws| ws.id == self.active_workspace_id)
+                .and_then(|ws| ws.environments.iter().find(|e| e.id == env_id))
+                .map(|e| e.name.clone())
+        });
         for workspace in &mut self.workspaces {
             for_each_draft_mut(&mut workspace.tree, &mut |draft| draft.clear_response());
         }
         self.active_workspace_id = id;
         // 尝试在新工作区中保留同名环境，避免切换后环境选择被丢弃。
         self.active_environment_id = prev_env_name.as_deref().and_then(|name| {
-            self.active_workspace()
+            self.workspaces[target_index]
                 .environments
                 .iter()
                 .find(|e| e.name == name)
@@ -658,7 +646,7 @@ impl PostmanState {
         self.environment_picker.close();
         self.open_tabs.clear();
         self.selected_node = None;
-        let first = first_request_id(&self.active_workspace().tree);
+        let first = first_request_id(&self.workspaces[target_index].tree);
         self.active_request_id = first.unwrap_or_else(|| self.create_blank_request());
         self.open_tabs.push(self.active_request_id);
         self.selected_node = Some(self.active_request_id);
@@ -995,6 +983,40 @@ impl PostmanState {
             draft.params = draft::ui_rows(request.params);
             draft.body_type = request.body_type;
             draft.body = TextEdit::new(request.body);
+            if let Some(auth) = request.auth {
+                draft.auth = AuthConfig {
+                    auth_type: auth.auth_type,
+                    username: TextEdit::new(auth.username),
+                    password: TextEdit::new(auth.password),
+                    token: TextEdit::new(auth.token),
+                    api_key: TextEdit::new(auth.api_key),
+                    api_key_value: TextEdit::new(auth.api_key_value),
+                    api_key_location: auth.api_key_location,
+                };
+            }
+            if let Some(description) = request.description {
+                draft.description = TextEdit::new(description);
+            }
+            if let Some(tags) = request.tags {
+                draft.tags = tags.into_iter().map(TextEdit::new).collect();
+            }
+            if let Some(tests_enabled) = request.tests_enabled {
+                draft.tests_enabled = tests_enabled;
+            }
+            if let Some(tests) = request.tests {
+                draft.tests = TextEdit::new(tests);
+            }
+            if let Some(variables) = request.response_variables {
+                draft.response_variables = variables
+                    .into_iter()
+                    .map(|variable| {
+                        ResponseVariable::new(variable.name, variable.source, variable.expression)
+                    })
+                    .collect();
+                draft.variable_pickers = (0..draft.response_variables.len())
+                    .map(|_| anomaly_rune_ui::PickerState::new())
+                    .collect();
+            }
         } else {
             // Legacy history entries without a captured request: restore method and URL only.
             draft.method = MethodChoice::from_label(&entry.method).unwrap_or_default();
@@ -1065,6 +1087,14 @@ fn cancel_subtree_drafts(node: &mut TreeNode) {
             for child in children {
                 cancel_subtree_drafts(child);
             }
+        }
+    }
+}
+
+impl Drop for PostmanState {
+    fn drop(&mut self) {
+        for workspace in &mut self.workspaces {
+            for_each_draft_mut(&mut workspace.tree, &mut |draft| draft.clear_response());
         }
     }
 }

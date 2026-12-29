@@ -279,3 +279,99 @@ fn runner_cookies_merge_back_into_the_session() {
     );
     handle.join().unwrap();
 }
+
+#[test]
+fn runner_deleted_cookies_are_removed_from_the_session_jar() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind delete-cookie server");
+    let addr = listener.local_addr().unwrap();
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let _ = read_request(&stream);
+        stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nSet-Cookie: old=; Max-Age=0; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .unwrap();
+    });
+    let mut rt = runtime();
+    let get_id = rt.state.request_id_named("Get hello").unwrap();
+    let base = format!("http://{addr}");
+    rt.update(|s, _| {
+        if let Some(workspace) = s
+            .workspaces
+            .iter_mut()
+            .find(|ws| ws.id == s.active_workspace_id)
+        {
+            workspace.environments[0].vars[0].value = TextEdit::new(base.clone());
+        }
+        let base_url = format!("http://{addr}/");
+        s.cookie_jar.set_cookie(
+            crate::state::Cookie::parse("old=1; Path=/", &base_url).expect("seed cookie"),
+        );
+    });
+    rt.update(|s, tx| s.run_node(get_id, tx));
+    let summary = wait_for_runner(&mut rt);
+    assert_eq!(summary.results.len(), 1);
+    assert_eq!(summary.results[0].status, Some(200));
+    assert!(
+        rt.state
+            .cookie_jar
+            .cookies
+            .iter()
+            .all(|cookie| cookie.name != "old"),
+        "cookies deleted during a run must be removed from the session jar"
+    );
+    handle.join().unwrap();
+}
+
+#[test]
+fn runner_large_response_temp_files_are_removed_after_the_run() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind large-body server");
+    let addr = listener.local_addr().unwrap();
+    let body_size = 1_234_567usize;
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let _ = read_request(&stream);
+        let head =
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {body_size}\r\nConnection: close\r\n\r\n");
+        stream.write_all(head.as_bytes()).unwrap();
+        let chunk = vec![b'x'; 64 * 1024];
+        let mut sent = 0;
+        while sent < body_size {
+            let take = (body_size - sent).min(chunk.len());
+            stream.write_all(&chunk[..take]).unwrap();
+            sent += take;
+        }
+    });
+    let mut rt = runtime();
+    let get_id = rt.state.request_id_named("Get hello").unwrap();
+    rt.update(|s, _| {
+        s.settings.memory_limit_mb = 1;
+        if let Some(workspace) = s
+            .workspaces
+            .iter_mut()
+            .find(|ws| ws.id == s.active_workspace_id)
+        {
+            workspace.environments[0].vars[0].value = TextEdit::new(format!("http://{addr}"));
+        }
+    });
+    rt.update(|s, tx| s.run_node(get_id, tx));
+    let summary = wait_for_runner(&mut rt);
+    assert_eq!(summary.results.len(), 1);
+    assert_eq!(summary.results[0].status, Some(200));
+    assert_eq!(summary.results[0].bytes_received, body_size as u64);
+    handle.join().unwrap();
+    let dir = std::env::temp_dir().join("apicraft-responses");
+    let leaked: Vec<_> = std::fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| entry.metadata().ok().map(|meta| (entry.path(), meta)))
+        .filter(|(_, meta)| meta.len() == body_size as u64)
+        .map(|(path, _)| path)
+        .collect();
+    assert!(
+        leaked.is_empty(),
+        "runner must clean up streamed response files: {leaked:?}"
+    );
+}

@@ -17,17 +17,18 @@ pub(super) fn generate_go(spec: &RequestSpec, vars: &[(String, String)]) -> Stri
     let url = go_escape(&compiled_url(spec, vars));
     let headers = compiled_headers(spec, vars);
 
+    let uses_raw_body = spec.body_sends()
+        && matches!(
+            spec.body_type,
+            BodyType::Json
+                | BodyType::Xml
+                | BodyType::Html
+                | BodyType::JavaScript
+                | BodyType::RawText
+                | BodyType::None
+        );
     let mut imports = vec!["\"fmt\"", "\"io\"", "\"net/http\""];
-    if matches!(
-        spec.body_type,
-        BodyType::Json
-            | BodyType::Xml
-            | BodyType::Html
-            | BodyType::JavaScript
-            | BodyType::RawText
-            | BodyType::None
-            | BodyType::UrlEncoded
-    ) {
+    if uses_raw_body || (spec.body_sends() && spec.body_type == BodyType::UrlEncoded) {
         imports.push("\"strings\"");
     }
     match spec.body_type {
@@ -75,8 +76,8 @@ pub(super) fn generate_go(spec: &RequestSpec, vars: &[(String, String)]) -> Stri
             | BodyType::RawText
             | BodyType::None => {
                 let body = go_escape(&substitute_variables(&spec.body, vars));
-                lines.push(format!("    body := strings.NewReader(\"{body}\")"));
-                lines.push("    req.Body = io.NopCloser(body)".to_owned());
+                lines.push(format!("    bodyReader := strings.NewReader(\"{body}\")"));
+                lines.push("    req.Body = io.NopCloser(bodyReader)".to_owned());
             }
             BodyType::UrlEncoded => {
                 lines.push("    form := neturl.Values{}".to_owned());
@@ -98,24 +99,30 @@ pub(super) fn generate_go(spec: &RequestSpec, vars: &[(String, String)]) -> Stri
             BodyType::MultipartForm => {
                 lines.push("    var payload bytes.Buffer".to_owned());
                 lines.push("    writer := multipart.NewWriter(&payload)".to_owned());
-                for param in &spec.params {
+                for (index, param) in spec.params.iter().enumerate() {
                     if !param.is_named() {
                         continue;
                     }
                     let name = go_escape(&substitute_variables(param.name.trim(), vars));
-                    if param.is_file && param.file_path.is_some() {
+                    if param.is_file
+                        && let Some(path) = &param.file_path
+                    {
                         let file_name = param
                             .file_name
                             .as_deref()
                             .map(|n| substitute_variables(n, vars))
+                            .or_else(|| path.file_name().map(|n| n.to_string_lossy().into_owned()))
                             .unwrap_or_default();
                         lines.push(format!(
-                            "    part, _ := writer.CreateFormFile(\"{name}\", \"{}\")",
+                            "    part{index}, _ := writer.CreateFormFile(\"{name}\", \"{}\")",
                             go_escape(&file_name)
                         ));
-                        lines.push("    file, _ := os.Open(\"path/to/file\")".to_owned());
-                        lines.push("    defer file.Close()".to_owned());
-                        lines.push("    io.Copy(part, file)".to_owned());
+                        lines.push(format!(
+                            "    file{index}, _ := os.Open(\"{}\")",
+                            go_escape(&path.to_string_lossy())
+                        ));
+                        lines.push(format!("    defer file{index}.Close()"));
+                        lines.push(format!("    io.Copy(part{index}, file{index})"));
                     } else {
                         lines.push(format!(
                             "    writer.WriteField(\"{name}\", \"{}\")",

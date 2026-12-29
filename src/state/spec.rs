@@ -51,7 +51,7 @@ impl From<(String, String)> for KvPair {
 }
 
 /// Plain-data authentication configuration.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AuthSpec {
     pub auth_type: AuthType,
     pub username: String,
@@ -106,11 +106,66 @@ impl AuthSpec {
 }
 
 /// Plain-data response variable extraction rule.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ResponseVariableSpec {
     pub name: String,
     pub source: ResponseVariableSource,
     pub expression: String,
+}
+
+/// One step of a simplified JSONPath expression (`$.a.b[0]` / `$['a']`).
+enum JsonPathSegment {
+    Key(String),
+    Index(usize),
+}
+
+fn parse_json_path(path: &str) -> Option<Vec<JsonPathSegment>> {
+    let mut rest = path.strip_prefix('$')?.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    let mut segments = Vec::new();
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix('.') {
+            let end = after.find(['.', '[']).unwrap_or(after.len());
+            let key = &after[..end];
+            if key.is_empty() {
+                return None;
+            }
+            segments.push(JsonPathSegment::Key(key.to_owned()));
+            rest = &after[end..];
+        } else {
+            let after = rest.strip_prefix('[')?;
+            let end = after.find(']')?;
+            let inner = after[..end].trim();
+            if let Some(quoted) = inner
+                .strip_prefix('"')
+                .and_then(|value| value.strip_suffix('"'))
+                .or_else(|| {
+                    inner
+                        .strip_prefix('\'')
+                        .and_then(|value| value.strip_suffix('\''))
+                })
+            {
+                segments.push(JsonPathSegment::Key(quoted.to_owned()));
+            } else {
+                let index: usize = inner.parse().ok()?;
+                segments.push(JsonPathSegment::Index(index));
+            }
+            rest = &after[end + 1..];
+        }
+    }
+    Some(segments)
+}
+
+fn json_value_to_string(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::String(text) => Some(text.clone()),
+        serde_json::Value::Number(number) => Some(number.to_string()),
+        serde_json::Value::Bool(flag) => Some(flag.to_string()),
+        serde_json::Value::Null => None,
+        other => serde_json::to_string(other).ok(),
+    }
 }
 
 impl ResponseVariableSpec {
@@ -128,18 +183,17 @@ impl ResponseVariableSpec {
                     .and_then(|caps| caps.get(1).map(|m| m.as_str().to_owned()))
             }
             ResponseVariableSource::JsonPath => {
-                let path = self.expression.strip_prefix('$')?;
-                let path = path.trim_start_matches('.');
-                if path.is_empty() {
-                    return None;
-                }
+                let segments = parse_json_path(&self.expression)?;
                 let body = response.body_for_processing();
                 let value: serde_json::Value = serde_json::from_str(&body).ok()?;
                 let mut current = &value;
-                for segment in path.split('.') {
-                    current = current.get(segment)?;
+                for segment in &segments {
+                    current = match segment {
+                        JsonPathSegment::Key(key) => current.get(key)?,
+                        JsonPathSegment::Index(index) => current.get(*index)?,
+                    };
                 }
-                current.as_str().map(|s| s.to_owned())
+                json_value_to_string(current)
             }
         }
     }
@@ -206,6 +260,8 @@ pub struct CompiledRequest {
     pub url: String,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    /// Header names added by auth that must not be forwarded across origins on redirect.
+    pub strip_on_redirect: Vec<String>,
 }
 
 /// Headers, URL and script effects resolved before body encoding.
@@ -538,12 +594,28 @@ impl RequestSpec {
             }
         }
 
+        let mut strip_on_redirect = Vec::new();
+        if self.auth.auth_type == AuthType::ApiKey
+            && self.auth.api_key_location == ApiKeyLocation::Header
+        {
+            let name = substitute_variables(&self.auth.api_key, vars);
+            let name = name.trim();
+            if !name.is_empty()
+                && headers
+                    .iter()
+                    .any(|(header, _)| header.eq_ignore_ascii_case(name))
+            {
+                strip_on_redirect.push(name.to_owned());
+            }
+        }
+
         Ok((
             CompiledRequest {
                 method: self.method.http(),
                 url,
                 headers,
                 body,
+                strip_on_redirect,
             },
             effects,
         ))

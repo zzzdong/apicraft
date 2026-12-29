@@ -142,15 +142,23 @@ pub(crate) fn run(s: &mut PostmanState, id: &str, tx: &mut Tx) {
             }
         }
         NEW_REQUEST => {
-            let parent = target
-                .filter(|&id| s.is_folder(id))
-                .or_else(|| s.selected_folder_id());
+            let parent = target.and_then(|id| {
+                if s.is_folder(id) {
+                    Some(id)
+                } else {
+                    crate::state::tree::containing_folder(&s.active_workspace().tree, id)
+                }
+            });
             s.new_request(parent);
         }
         NEW_FOLDER => {
-            let parent = target
-                .filter(|&id| s.is_folder(id))
-                .or_else(|| s.selected_folder_id());
+            let parent = target.and_then(|id| {
+                if s.is_folder(id) {
+                    Some(id)
+                } else {
+                    crate::state::tree::containing_folder(&s.active_workspace().tree, id)
+                }
+            });
             s.new_folder(parent);
         }
         DELETE => {

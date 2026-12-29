@@ -14,8 +14,8 @@ use rune_psychoscript::{Script, ScriptOptions, Sources, Val};
 use tokio_util::sync::CancellationToken;
 
 use crate::state::{
-    AppSettings, CompiledRequest, MAX_PREVIEW_BYTES, ResponseView, SCRIPT_MEMORY_LIMIT,
-    SCRIPT_TIME_LIMIT, ScriptEffects,
+    AppSettings, CompiledRequest, Cookie, CookieJar, MAX_PREVIEW_BYTES, ResponseView,
+    SCRIPT_MEMORY_LIMIT, SCRIPT_TIME_LIMIT, ScriptEffects,
 };
 
 static RESPONSE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -114,12 +114,47 @@ fn resolve_redirect_location(base: &http::Uri, location: &str) -> Option<http::U
         .map(|uri| normalize_uri_path(&uri))
 }
 
+/// Result of one transport execution: the final response plus every `Set-Cookie` seen along
+/// the redirect chain, each paired with the URL of the response that set it.
+pub(crate) struct HttpOutcome {
+    pub response: ResponseView,
+    pub set_cookies: Vec<(String, String)>,
+    /// Effective method of the final hop (may differ from the initial method after redirects).
+    pub final_method: http::Method,
+}
+
+fn effective_port(uri: &http::Uri) -> Option<u16> {
+    uri.port_u16().or_else(|| match uri.scheme_str() {
+        Some("http") => Some(80),
+        Some("https") => Some(443),
+        _ => None,
+    })
+}
+
+fn same_origin(a: &http::Uri, b: &http::Uri) -> bool {
+    a.scheme_str() == b.scheme_str()
+        && a.host() == b.host()
+        && effective_port(a) == effective_port(b)
+}
+
+fn is_sensitive_header(name: &str, extra: &[String]) -> bool {
+    name.eq_ignore_ascii_case("authorization")
+        || name.eq_ignore_ascii_case("cookie")
+        || name.eq_ignore_ascii_case("proxy-authorization")
+        || name.eq_ignore_ascii_case("host")
+        || extra.iter().any(|header| name.eq_ignore_ascii_case(header))
+}
+
 /// Runs one compiled request inside the shared tokio runtime; cancels cleanly on `cancel` or timeout.
+///
+/// When `cookie_jar` is supplied, matching cookies are attached on every hop (so cookies set by
+/// an intermediate redirect or scoped to the redirected path are honored).
 pub(crate) fn execute_http(
     compiled: CompiledRequest,
     settings: AppSettings,
     cancel: CancellationToken,
-) -> Result<ResponseView, String> {
+    mut cookie_jar: Option<CookieJar>,
+) -> Result<HttpOutcome, String> {
     crate::net::runtime().block_on(async move {
         let start = std::time::Instant::now();
         let mut compiled = compiled;
@@ -128,6 +163,7 @@ pub(crate) fn execute_http(
         let deadline = tokio::time::Instant::now() + settings.request_timeout();
 
         let mut followed = 0usize;
+        let mut set_cookies: Vec<(String, String)> = Vec::new();
         let response = loop {
             let uri: http::Uri = compiled
                 .url
@@ -139,7 +175,27 @@ pub(crate) fn execute_http(
                 return Err("Only http:// and https:// URLs are supported.".to_owned());
             }
 
-            let request = compiled.clone().into_http_request()?;
+            let mut hop = compiled.clone();
+            if let Some(jar) = &cookie_jar
+                && let Some(host) = uri.host()
+            {
+                let secure = uri.scheme() == Some(&http::uri::Scheme::HTTPS);
+                if let Some(cookie_header) = jar.cookie_header(host, uri.path(), secure) {
+                    if let Some(slot) = hop
+                        .headers
+                        .iter_mut()
+                        .find(|(name, _)| name.eq_ignore_ascii_case("cookie"))
+                    {
+                        if !slot.1.is_empty() {
+                            slot.1.push_str("; ");
+                        }
+                        slot.1.push_str(&cookie_header);
+                    } else {
+                        hop.headers.push(("Cookie".to_owned(), cookie_header));
+                    }
+                }
+            }
+            let request = hop.into_http_request()?;
             let response = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err("Request cancelled".to_owned()),
@@ -148,6 +204,20 @@ pub(crate) fn execute_http(
                         .map_err(|err| format!("HTTP request failed: {err}"))?
                 }
             };
+
+            // Record Set-Cookie from every hop against the URL that produced it so session state
+            // and subsequent redirect hops see intermediate cookies with the right scope.
+            let hop_url = uri.to_string();
+            for value in response.headers().get_all("set-cookie") {
+                if let Ok(raw) = value.to_str() {
+                    set_cookies.push((hop_url.clone(), raw.to_owned()));
+                    if let Some(jar) = &mut cookie_jar
+                        && let Some(cookie) = Cookie::parse(raw, &hop_url)
+                    {
+                        jar.set_cookie(cookie);
+                    }
+                }
+            }
 
             let status = response.status();
             let should_redirect = settings.follow_redirects
@@ -162,25 +232,23 @@ pub(crate) fn execute_http(
                 let Some(next_uri) = location.and_then(|loc| resolve_redirect_location(&uri, loc)) else {
                     break response;
                 };
-                // RFC 7231 §6.4: 301/302/303 switch to GET and drop the body;
+                // RFC 7231 §6.4: 301/302/303 switch to GET and drop the body (HEAD stays HEAD);
                 // 307/308 preserve the method and body. Never leak credentials across origins.
                 let status_code = status.as_u16();
-                let same_origin = uri.host() == next_uri.host()
-                    && uri.port_u16() == next_uri.port_u16()
-                    && uri.scheme() == next_uri.scheme();
-                if (301..=303).contains(&status_code) {
+                if (301..=303).contains(&status_code) && compiled.method != http::Method::HEAD {
                     compiled.method = http::Method::GET;
                     compiled.body.clear();
                     compiled.headers.retain(|(name, _)| {
                         !name.eq_ignore_ascii_case("content-type")
                             && !name.eq_ignore_ascii_case("content-length")
+                            && !name.eq_ignore_ascii_case("transfer-encoding")
                     });
                 }
-                if !same_origin {
-                    compiled.headers.retain(|(name, _)| {
-                        !name.eq_ignore_ascii_case("authorization")
-                            && !name.eq_ignore_ascii_case("cookie")
-                    });
+                if !same_origin(&uri, &next_uri) {
+                    let extra = compiled.strip_on_redirect.clone();
+                    compiled
+                        .headers
+                        .retain(|(name, _)| !is_sensitive_header(name, &extra));
                 }
                 compiled.url = next_uri.to_string();
                 continue;
@@ -245,9 +313,11 @@ pub(crate) fn execute_http(
                 match File::create(&path) {
                     Ok(handle) => {
                         let mut writer = BufWriter::new(handle);
-                        writer
-                            .write_all(&buffered)
-                            .map_err(|err| format!("Could not write response file: {err}"))?;
+                        if let Err(err) = writer.write_all(&buffered) {
+                            drop(writer);
+                            fs::remove_file(&path).ok();
+                            return Err(format!("Could not write response file: {err}"));
+                        }
                         buffered.clear();
                         file = Some(writer);
                         body_file = Some(path);
@@ -258,9 +328,12 @@ pub(crate) fn execute_http(
                 }
             }
             match &mut file {
-                Some(writer) => writer
-                    .write_all(&chunk)
-                    .map_err(|err| format!("Could not write response file: {err}"))?,
+                Some(writer) => {
+                    if let Err(err) = writer.write_all(&chunk) {
+                        drop_file(&mut file, &body_file);
+                        return Err(format!("Could not write response file: {err}"));
+                    }
+                }
                 None => {
                     let take = chunk.len().min(MAX_PREVIEW_BYTES.saturating_sub(preview.len()));
                     preview.extend_from_slice(&chunk[..take]);
@@ -268,21 +341,37 @@ pub(crate) fn execute_http(
                 }
             }
         }
-        if let Some(mut writer) = file {
-            writer
-                .flush()
-                .map_err(|err| format!("Could not flush response file: {err}"))?;
+        if let Some(mut writer) = file
+            && let Err(err) = writer.flush()
+        {
+            drop(writer);
+            if let Some(path) = &body_file {
+                fs::remove_file(path).ok();
+            }
+            return Err(format!("Could not flush response file: {err}"));
         }
-        Ok(ResponseView {
-            status,
-            reason,
-            body: String::from_utf8_lossy(&preview).into_owned(),
-            bytes_received: total,
-            body_file,
-            headers: response_headers,
-            duration_ms: start.elapsed().as_millis() as u64,
-            test_results: vec![],
-            final_url: Some(compiled.url),
+        // In-memory bodies keep the full payload; streamed bodies keep a 64 KiB preview while
+        // the complete response lives in `body_file`.
+        let body_bytes = if body_file.is_some() {
+            &preview
+        } else {
+            &buffered
+        };
+        let final_method = compiled.method.clone();
+        Ok(HttpOutcome {
+            response: ResponseView {
+                status,
+                reason,
+                body: String::from_utf8_lossy(body_bytes).into_owned(),
+                bytes_received: total,
+                body_file,
+                headers: response_headers,
+                duration_ms: start.elapsed().as_millis() as u64,
+                test_results: vec![],
+                final_url: Some(compiled.url),
+            },
+            set_cookies,
+            final_method,
         })
     })
 }
@@ -291,6 +380,15 @@ fn drop_file(file: &mut Option<BufWriter<File>>, path: &Option<PathBuf>) {
     *file = None;
     if let Some(path) = path {
         fs::remove_file(path).ok();
+    }
+}
+
+/// Applies `(url, Set-Cookie value)` pairs to a cookie jar.
+pub(crate) fn apply_set_cookies(jar: &mut CookieJar, set_cookies: &[(String, String)]) {
+    for (url, raw) in set_cookies {
+        if let Some(cookie) = Cookie::parse(raw, url) {
+            jar.set_cookie(cookie);
+        }
     }
 }
 
