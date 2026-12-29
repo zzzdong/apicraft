@@ -12,6 +12,8 @@ pub(crate) const NEW_REQUEST: &str = "tree-new-request";
 pub(crate) const NEW_FOLDER: &str = "tree-new-folder";
 pub(crate) const DELETE: &str = "tree-delete";
 pub(crate) const RUN: &str = "tree-run";
+pub(crate) const RUN_OPTIONS: &str = "tree-run-options";
+pub(crate) const FOLDER_SETTINGS: &str = "tree-folder-settings";
 
 pub(crate) const TAB_SAVE: &str = "request-tab-save";
 pub(crate) const TAB_SAVE_AS: &str = "request-tab-save-as";
@@ -49,6 +51,16 @@ pub(crate) fn entries_for(is_folder: bool) -> Vec<MenuEntry> {
         items.push(
             MenuItem::new(RUN, "Run collection")
                 .icon(&icons::TASK)
+                .into(),
+        );
+        items.push(
+            MenuItem::new(RUN_OPTIONS, "Run with options…")
+                .icon(&icons::TASK)
+                .into(),
+        );
+        items.push(
+            MenuItem::new(FOLDER_SETTINGS, "Folder settings…")
+                .icon(&icons::SETTINGS_GEAR)
                 .into(),
         );
     }
@@ -169,6 +181,16 @@ pub(crate) fn run(s: &mut PostmanState, id: &str, tx: &mut Tx) {
         RUN => {
             if let Some(id) = target {
                 s.run_node(id, tx);
+            }
+        }
+        RUN_OPTIONS => {
+            if let Some(id) = target {
+                s.open_runner_setup(id);
+            }
+        }
+        FOLDER_SETTINGS => {
+            if let Some(id) = target {
+                s.open_folder_settings(id);
             }
         }
         _ => {}

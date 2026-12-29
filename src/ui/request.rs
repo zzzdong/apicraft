@@ -9,8 +9,11 @@ use rune_kit::{CodeEditor, IconButtonVariant, TextArea, TextInput};
 use rune_theme_opencode::icons;
 
 use crate::state::{
-    ApiKeyLocation, AuthType, BodyType, ContextKind, Dialog, HeaderRow, MethodChoice, PostmanState,
-    RequestTab,
+    ApiKeyLocation, AuthType, BodyType, BulkTarget, ContextKind, Dialog, HeaderRow, MethodChoice,
+    PostmanState, RequestTab,
+};
+use crate::ui::request_extras::{
+    aws_panel, oauth_panel, request_settings_panel, variable_picker, variable_status_bar,
 };
 use crate::ui::{REQUEST_PANEL_H, hairline, icon_btn, method_color};
 use anomaly_rune_ui::PickerState;
@@ -158,6 +161,7 @@ pub(crate) fn request_bar(s: &PostmanState, p: Paint, layer: &mut Vec<El>) -> El
             .build(p)
     };
 
+    let variable_insert_picker = variable_picker(s, p, layer);
     let bar = row()
         .key("request-bar")
         .w_full()
@@ -174,14 +178,22 @@ pub(crate) fn request_bar(s: &PostmanState, p: Paint, layer: &mut Vec<El>) -> El
                 .shrink()
                 .child(url),
         )
+        .child(variable_insert_picker)
         .child(generate)
         .child(send);
-    surface::apply(bar, p, SurfaceLevel::Card, p.m.radii.lg)
+    let bar = surface::apply(bar, p, SurfaceLevel::Card, p.m.radii.lg);
+    col()
+        .key("request-bar-wrap")
+        .w_full()
+        .gap(4.0)
+        .child(bar)
+        .children(variable_status_bar(s, p))
 }
 
 struct KvPanelConfig {
     singular: &'static str,
     plural: &'static str,
+    bulk_target: BulkTarget,
     get_rows: fn(&mut PostmanState) -> &mut Vec<HeaderRow>,
     add_row: fn(&mut PostmanState),
     remove_row: fn(&mut PostmanState, usize),
@@ -194,6 +206,7 @@ struct KvPanelConfig {
 fn kv_panel(p: Paint, cfg: &KvPanelConfig, rows: &[HeaderRow]) -> El {
     let singular = cfg.singular;
     let plural = cfg.plural;
+    let bulk_target = cfg.bulk_target;
     let get_rows = cfg.get_rows;
     let add_row = cfg.add_row;
     let remove_row = cfg.remove_row;
@@ -218,6 +231,18 @@ fn kv_panel(p: Paint, cfg: &KvPanelConfig, rows: &[HeaderRow]) -> El {
                 .font(p.meta())
                 .color(p.muted())
                 .grow(1.0),
+        )
+        .child(
+            icon_btn(
+                &icons::CODE_LINES,
+                "Bulk edit",
+                IconButtonVariant::GhostMuted,
+            )
+            .on_press(move |s: &mut PostmanState, _: &mut Tx| {
+                s.open_bulk_edit(bulk_target);
+            })
+            .build(p.k)
+            .key(format!("bulk-edit-{plural}")),
         )
         .child(
             icon_btn(&icons::PLUS, cfg.add_help, IconButtonVariant::GhostMuted)
@@ -312,6 +337,7 @@ pub(crate) fn headers_panel(s: &PostmanState, p: Paint) -> El {
         &KvPanelConfig {
             singular: "header",
             plural: "headers",
+            bulk_target: BulkTarget::Headers,
             get_rows: |s| &mut s.active_draft_mut().expect("draft").headers,
             add_row: |s| {
                 if let Some(draft) = s.active_draft_mut() {
@@ -338,6 +364,7 @@ pub(crate) fn params_panel(s: &PostmanState, p: Paint) -> El {
         &KvPanelConfig {
             singular: "param",
             plural: "params",
+            bulk_target: BulkTarget::QueryParams,
             get_rows: |s| &mut s.active_draft_mut().expect("draft").query_params,
             add_row: |s| {
                 if let Some(draft) = s.active_draft_mut() {
@@ -407,14 +434,27 @@ pub(crate) fn body_panel(s: &PostmanState, p: Paint, layer: &mut Vec<El>) -> El 
         draft.body_type,
         BodyType::UrlEncoded | BodyType::MultipartForm
     );
-    let section_title = if is_kv {
-        "Key / Value"
-    } else {
-        "Raw Request Body"
+    let section_title = match draft.body_type {
+        BodyType::UrlEncoded | BodyType::MultipartForm => "Key / Value",
+        BodyType::Binary => "Binary Body",
+        BodyType::Graphql => "GraphQL Request",
+        _ => "Raw Request Body",
     };
 
     let mut toolbar: Vec<El> = Vec::new();
     let editor: El = if is_kv {
+        toolbar.push(
+            icon_btn(
+                &icons::CODE_LINES,
+                "Bulk edit form fields",
+                IconButtonVariant::GhostMuted,
+            )
+            .on_press(|s: &mut PostmanState, _: &mut Tx| {
+                s.open_bulk_edit(BulkTarget::BodyParams);
+            })
+            .build(p.k)
+            .key("bulk-edit-body"),
+        );
         toolbar.push(
             icon_btn(&icons::PLUS, "Add item", IconButtonVariant::GhostMuted)
                 .on_press(|s: &mut PostmanState, _: &mut Tx| {
@@ -592,6 +632,95 @@ pub(crate) fn body_panel(s: &PostmanState, p: Paint, layer: &mut Vec<El>) -> El 
             .w_full()
             .grow(1.0)
             .min_h(0.0)
+    } else if draft.body_type == BodyType::Binary {
+        let display = draft
+            .binary_file_path
+            .as_ref()
+            .map(|path| path.to_string_lossy().to_string())
+            .unwrap_or_else(|| "(no file selected)".to_owned());
+        let choose = Button::new("Select file")
+            .size(anomaly_rune_ui::ButtonSize::Small)
+            .key("binary-choose-file")
+            .on_press(|_s: &mut PostmanState, tx: &mut Tx| {
+                let options = FileDialogOptions {
+                    title: "Select binary body file".to_owned(),
+                    ..FileDialogOptions::default()
+                };
+                tx.open_file(options, |s: &mut PostmanState, result, _tx| {
+                    if let Ok(Some(path)) = result
+                        && let Some(draft) = s.active_draft_mut()
+                    {
+                        draft.binary_file_path = Some(path);
+                    }
+                });
+            })
+            .build(p);
+        col()
+            .key("binary-body-panel")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .gap(8.0)
+            .px(12.0)
+            .py(10.0)
+            .child(
+                text(display)
+                    .key("binary-file-path")
+                    .font(p.description())
+                    .color(p.text())
+                    .wrap_anywhere(),
+            )
+            .child(choose)
+            .child(
+                TextInput::new(&draft.binary_content_type)
+                    .label("Content-Type")
+                    .placeholder("Auto-detect from extension (default application/octet-stream)")
+                    .width(None)
+                    .on_edit(|s: &mut PostmanState| {
+                        &mut s.active_draft_mut().expect("draft").binary_content_type
+                    })
+                    .build(p.k)
+                    .key("binary-content-type"),
+            )
+    } else if draft.body_type == BodyType::Graphql {
+        let query_editor = CodeEditor::new(&draft.body)
+            .plain()
+            .wrap(true)
+            .internal_scroll(false)
+            .padding(12.0, 6.0)
+            .key("request-body")
+            .label("GraphQL query")
+            .on_edit(|s: &mut PostmanState| &mut s.active_draft_mut().expect("draft").body)
+            .build(p.k);
+        let variables_editor = CodeEditor::new(&draft.graphql_variables)
+            .language("json")
+            .height(84.0)
+            .padding(10.0, 4.0)
+            .scroll_bar(true)
+            .label("GraphQL variables (JSON)")
+            .on_edit(|s: &mut PostmanState| {
+                &mut s.active_draft_mut().expect("draft").graphql_variables
+            })
+            .build(p.k)
+            .key("graphql-variables");
+        col()
+            .key("graphql-body-panel")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .gap(4.0)
+            .child(
+                col()
+                    .key("graphql-query-viewport")
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .child(query_editor),
+            )
+            .child(variables_editor)
     } else {
         let body_text = &draft.body.text;
         if draft.body_type == BodyType::Json {
@@ -690,6 +819,45 @@ pub(crate) fn body_panel(s: &PostmanState, p: Paint, layer: &mut Vec<El>) -> El 
         )
         .children(toolbar);
 
+    let raw_content_type_row = if matches!(
+        draft.body_type,
+        BodyType::Json
+            | BodyType::Xml
+            | BodyType::Html
+            | BodyType::JavaScript
+            | BodyType::RawText
+            | BodyType::None
+    ) {
+        Some(
+            row()
+                .key("raw-content-type-row")
+                .w_full()
+                .h(34.0)
+                .shrink()
+                .px(p.m.row_px)
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text("Content-Type")
+                        .key("raw-content-type-label")
+                        .font(p.meta())
+                        .color(p.muted()),
+                )
+                .child(
+                    TextInput::new(&draft.raw_content_type)
+                        .label("Content-Type override")
+                        .placeholder("Optional, e.g. application/yaml")
+                        .width(None)
+                        .on_edit(|s: &mut PostmanState| {
+                            &mut s.active_draft_mut().expect("draft").raw_content_type
+                        })
+                        .build(p.k)
+                        .key("raw-content-type"),
+                ),
+        )
+    } else {
+        None
+    };
     let content = col()
         .key("body-panel")
         .w_full()
@@ -698,6 +866,7 @@ pub(crate) fn body_panel(s: &PostmanState, p: Paint, layer: &mut Vec<El>) -> El 
         .gap(0.0)
         .child(type_row)
         .child(hairline(p, "body-type-divider"))
+        .children(raw_content_type_row)
         .child(subheader)
         .child(hairline(p, "body-subheader-divider"))
         .child(editor);
@@ -895,6 +1064,27 @@ pub(crate) fn auth_panel(s: &PostmanState, p: Paint, layer: &mut Vec<El>) -> El 
                 .build(p.k)
                 .key("auth-token"),
         );
+    let bearer = {
+        let token = draft.auth.token.text.trim();
+        if token.matches('.').count() >= 2 {
+            let message = match crate::state::auth::jwt_summary(token) {
+                Some(summary) => summary,
+                None => match crate::state::auth::decode_jwt(token) {
+                    Ok(_) => "JWT decoded".to_owned(),
+                    Err(error) => format!("Invalid JWT: {error}"),
+                },
+            };
+            bearer.child(
+                text(message)
+                    .key("auth-jwt-summary")
+                    .font(p.description())
+                    .color(p.text())
+                    .wrap(),
+            )
+        } else {
+            bearer
+        }
+    };
 
     // API Key location picker
     let api_key_location_options: Vec<anomaly_rune_ui::PickerOption> = vec![
@@ -998,16 +1188,27 @@ pub(crate) fn auth_panel(s: &PostmanState, p: Paint, layer: &mut Vec<El>) -> El 
         AuthType::BearerToken => bearer,
         AuthType::ApiKey => api_key,
         AuthType::DigestAuth => basic,
+        AuthType::OAuth2 => oauth_panel(s, draft, p, layer),
+        AuthType::AwsSigV4 => aws_panel(draft, p),
     };
+    let inherit_row = SettingsRow::new("auth-inherit-row", "Inherit authentication")
+        .description("Use collection/folder auth when this request has no auth type.")
+        .switch(draft.auth_inherit, |s: &mut PostmanState, on| {
+            if let Some(draft) = s.active_draft_mut() {
+                draft.auth_inherit = on;
+            }
+        })
+        .build(p);
 
     let panel = col()
         .key("auth-panel")
         .w_full()
         .h(REQUEST_PANEL_H)
         .min_h(0.0)
-        .gap(8.0)
+        .gap(4.0)
         .px(12.0)
         .child(type_row)
+        .child(inherit_row)
         .child(content);
 
     surface::apply(panel, p, SurfaceLevel::Card, p.m.radii.lg)
@@ -1084,6 +1285,7 @@ pub(crate) fn request_tabs(s: &PostmanState, p: Paint) -> El {
         RequestTab::Tests => caption(p, "Assertions · pm.assert API"),
         RequestTab::Variables => caption(p, "Response Variables"),
         RequestTab::Description => caption(p, "Request docs & tags"),
+        RequestTab::Settings => caption(p, "Per-request overrides"),
     };
     row()
         .key("request-tabs")
@@ -1301,6 +1503,7 @@ pub(crate) fn request_tab_panel(s: &PostmanState, p: Paint, layer: &mut Vec<El>)
         RequestTab::Tests => tests_panel(s, p),
         RequestTab::Variables => variables_panel(s, p, layer),
         RequestTab::Description => description_panel(s, p),
+        RequestTab::Settings => request_settings_panel(s, p, layer),
     }
 }
 

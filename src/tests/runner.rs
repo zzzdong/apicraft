@@ -375,3 +375,180 @@ fn runner_large_response_temp_files_are_removed_after_the_run() {
         "runner must clean up streamed response files: {leaked:?}"
     );
 }
+
+#[test]
+fn runner_runs_data_file_iterations_with_local_variables() {
+    let server = TestServer::start(2);
+    let base = server.url("");
+    let mut rt = runtime();
+    let get_id = rt.state.request_id_named("Get hello").unwrap();
+    let data_path =
+        std::env::temp_dir().join(format!("apicraft-runner-data-{}.csv", std::process::id()));
+    std::fs::write(&data_path, "slug,label\nalpha,A\nbeta,B\n").unwrap();
+    rt.update(|s, _| {
+        if let Some(workspace) = s
+            .workspaces
+            .iter_mut()
+            .find(|ws| ws.id == s.active_workspace_id)
+        {
+            workspace.environments[0].vars[0].value = TextEdit::new(base.clone());
+        }
+        s.open_request(get_id);
+        let draft = s.active_draft_mut().unwrap();
+        draft.method = MethodChoice::Get;
+        draft.url = TextEdit::new("{{base_url}}/items/{{slug}}");
+        draft.script_enabled = false;
+        draft.tests_enabled = false;
+        s.runner_config.data_file = data_path.to_string_lossy().to_string();
+        s.runner_config.iterations = 1;
+        s.runner_config.fail_fast = false;
+        s.runner_config.retries = 0;
+    });
+    rt.update(|s, tx| s.run_node(get_id, tx));
+    let summary = wait_for_runner(&mut rt);
+    assert!(summary.error.is_none(), "{summary:?}");
+    assert_eq!(summary.iterations, 2);
+    assert_eq!(summary.results.len(), 2);
+    assert_eq!(summary.results[0].iteration, 1);
+    assert_eq!(summary.results[1].iteration, 2);
+    assert!(
+        summary
+            .results
+            .iter()
+            .all(|result| result.status == Some(200))
+    );
+    assert_eq!(rt.state.runner_progress.lock().unwrap().completed, 2);
+    let captured = server.join();
+    assert!(
+        captured[0].request_line.contains("/items/alpha"),
+        "{}",
+        captured[0].request_line
+    );
+    assert!(
+        captured[1].request_line.contains("/items/beta"),
+        "{}",
+        captured[1].request_line
+    );
+    let _ = std::fs::remove_file(&data_path);
+}
+
+#[test]
+fn runner_fail_fast_and_retry_options() {
+    // Fail-fast stops after the first failing request.
+    let server = TestServer::start(1);
+    let base = server.url("");
+    let mut rt = runtime();
+    let folder_id = rt.state.active_workspace().tree[0].id();
+    let get_id = rt.state.request_id_named("Get hello").unwrap();
+    rt.update(|s, _| {
+        if let Some(workspace) = s
+            .workspaces
+            .iter_mut()
+            .find(|ws| ws.id == s.active_workspace_id)
+        {
+            workspace.environments[0].vars[0].value = TextEdit::new(base.clone());
+        }
+        s.open_request(get_id);
+        let draft = s.active_draft_mut().unwrap();
+        draft.url = TextEdit::new("{{base_url}}/fail");
+        draft.tests_enabled = true;
+        draft.tests = TextEdit::new(
+            "pm.test(\"fails\", function() { pm.expect(pm.response.code).to.equal(201); });",
+        );
+        s.runner_config.fail_fast = true;
+    });
+    rt.update(|s, tx| s.run_node(folder_id, tx));
+    let summary = wait_for_runner(&mut rt);
+    assert_eq!(
+        summary.results.len(),
+        1,
+        "fail-fast stops after first failure: {summary:?}"
+    );
+    assert!(!summary.results[0].passed());
+    let _ = server.join();
+
+    // Retry on a dropped connection succeeds on the second attempt.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind retry server");
+    let addr = listener.local_addr().unwrap();
+    let handle = thread::spawn(move || {
+        let (first, _) = listener.accept().expect("accept first attempt");
+        let _ = read_request(&first);
+        drop(first);
+        let (mut second, _) = listener.accept().expect("accept retry attempt");
+        let captured = read_request(&second);
+        second
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .unwrap();
+        captured
+    });
+    let mut rt = runtime();
+    let get_id = rt.state.request_id_named("Get hello").unwrap();
+    rt.update(|s, _| {
+        if let Some(workspace) = s
+            .workspaces
+            .iter_mut()
+            .find(|ws| ws.id == s.active_workspace_id)
+        {
+            workspace.environments[0].vars[0].value = TextEdit::new(format!("http://{addr}"));
+        }
+        s.open_request(get_id);
+        let draft = s.active_draft_mut().unwrap();
+        draft.url = TextEdit::new("{{base_url}}/retry");
+        draft.script_enabled = false;
+        draft.tests_enabled = false;
+        s.runner_config.fail_fast = false;
+        s.runner_config.retries = 1;
+    });
+    rt.update(|s, tx| s.run_node(get_id, tx));
+    let summary = wait_for_runner(&mut rt);
+    assert_eq!(summary.results.len(), 1);
+    assert_eq!(summary.results[0].status, Some(200), "{summary:?}");
+    assert!(summary.results[0].error.is_none(), "{summary:?}");
+    let captured = handle.join().unwrap();
+    assert!(captured.request_line.contains("/retry"));
+}
+
+#[test]
+fn runner_report_formats_include_results_and_failures() {
+    let summary = crate::runner::RunSummary {
+        iterations: 1,
+        duration_ms: 25,
+        results: vec![
+            crate::runner::RunResult {
+                name: "Failing".to_owned(),
+                method: "GET".to_owned(),
+                url: "http://api.test/fail".to_owned(),
+                status: Some(500),
+                tests: vec![TestResult {
+                    name: "status is 200".to_owned(),
+                    passed: false,
+                    error: Some("assertion failed".to_owned()),
+                }],
+                ..Default::default()
+            },
+            crate::runner::RunResult {
+                name: "Passing".to_owned(),
+                method: "POST".to_owned(),
+                url: "http://api.test/pass".to_owned(),
+                status: Some(200),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let junit = crate::runner::report_junit(&summary);
+    assert!(junit.contains("<testsuites tests=\"2\" failures=\"1\""));
+    assert!(
+        junit.contains("<failure message=\"status is 200: assertion failed\">"),
+        "{junit}"
+    );
+    let json: serde_json::Value =
+        serde_json::from_str(&crate::runner::report_json(&summary)).unwrap();
+    assert_eq!(json["passed"], 1);
+    assert_eq!(json["failed"], 1);
+    assert_eq!(json["results"][0]["name"], "Failing");
+    let html = crate::runner::report_html(&summary);
+    assert!(html.contains("APICraft Collection Run"));
+    assert!(html.contains("Failing"));
+    assert!(html.contains("Passing"));
+}

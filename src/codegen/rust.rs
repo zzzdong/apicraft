@@ -39,6 +39,8 @@ pub(super) fn generate_rust(spec: &RequestSpec, vars: &[(String, String)]) -> St
             | BodyType::Html
             | BodyType::JavaScript
             | BodyType::RawText
+            | BodyType::Graphql
+            | BodyType::Binary
             | BodyType::None => {
                 let body = rs_escape(&substitute_variables(&spec.body, vars));
                 lines.push(format!("        .body(\"{body}\")"));

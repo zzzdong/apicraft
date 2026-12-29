@@ -22,7 +22,7 @@ clean and modular.
 
 ## Current status
 
-Implemented and covered by the headless test suite (173 tests):
+Implemented and covered by the headless test suite (196 tests):
 
 - **Requests:** 9 HTTP methods; params, headers, auth (Basic, Bearer, API Key, Digest); bodies
   (none, urlencoded, multipart with binary files, JSON, XML, HTML, JavaScript, raw text);

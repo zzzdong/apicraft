@@ -45,6 +45,8 @@ pub(super) fn generate_powershell(spec: &RequestSpec, vars: &[(String, String)])
             | BodyType::Html
             | BodyType::JavaScript
             | BodyType::RawText
+            | BodyType::Graphql
+            | BodyType::Binary
             | BodyType::None => {
                 let body = ps_escape(&substitute_variables(&spec.body, vars));
                 lines.push(format!("$body = \"{body}\""));

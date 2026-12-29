@@ -472,6 +472,19 @@ fn tree_actions(s: &PostmanState, p: Paint) -> El {
             .build(p.k)
             .key("open-import"),
         )
+        .child(
+            icon_btn(
+                &icons::SETTINGS_GEAR,
+                "Collection settings (variables, scripts, auth)",
+                IconButtonVariant::GhostMuted,
+            )
+            .on_press(|s: &mut PostmanState, tx: &mut Tx| {
+                s.open_collection_settings();
+                tx.instant();
+            })
+            .build(p.k)
+            .key("collection-settings"),
+        )
         .child(el().key("tree-actions-spacer").grow(1.0))
         .child(
             icon_btn(
@@ -709,16 +722,162 @@ fn environment_panel(s: &PostmanState, p: Paint) -> El {
             .collect::<Vec<_>>(),
     );
 
-    let env_header_actions = row().key("env-header-actions").gap(6.0).center_y().child(
-        icon_btn(
-            &icons::PLUS,
-            "New environment",
-            IconButtonVariant::GhostMuted,
+    let env_header_actions = row()
+        .key("env-header-actions")
+        .gap(2.0)
+        .center_y()
+        .child(
+            icon_btn(
+                &icons::SETTINGS_GEAR,
+                "Edit global variables",
+                IconButtonVariant::GhostMuted,
+            )
+            .on_press(|s: &mut PostmanState, tx: &mut Tx| {
+                s.open_variables_dialog(crate::state::VariableDialogTarget::Globals);
+                tx.instant();
+            })
+            .build(p.k)
+            .key("edit-globals"),
         )
-        .on_press(|s: &mut PostmanState| s.open_environment_dialog(None))
-        .build(p.k)
-        .key("new-environment"),
-    );
+        .child(
+            icon_btn(
+                &icons::OPEN_FILE,
+                "Import environment from JSON",
+                IconButtonVariant::GhostMuted,
+            )
+            .on_press(|_s: &mut PostmanState, tx: &mut Tx| {
+                let options = FileDialogOptions {
+                    title: "Import environment".to_owned(),
+                    ..FileDialogOptions::default()
+                }
+                .filter("Postman environment", &["json"]);
+                tx.open_file(options, |s: &mut PostmanState, result, tx| {
+                    let outcome = map_file_result(result, |path| {
+                        let text = std::fs::read_to_string(&path).map_err(|err| err.to_string())?;
+                        let name = s.import_environment_json(&text)?;
+                        Ok((
+                            "Environment imported".to_owned(),
+                            format!("Imported '{name}'."),
+                        ))
+                    });
+                    show_file_result(s, outcome, tx);
+                });
+            })
+            .build(p.k)
+            .key("import-environment"),
+        )
+        .child(
+            icon_btn(
+                &icons::OPEN_FILE,
+                "Import globals from JSON",
+                IconButtonVariant::GhostMuted,
+            )
+            .on_press(|_s: &mut PostmanState, tx: &mut Tx| {
+                let options = FileDialogOptions {
+                    title: "Import globals".to_owned(),
+                    ..FileDialogOptions::default()
+                }
+                .filter("Globals", &["json"]);
+                tx.open_file(options, |s: &mut PostmanState, result, tx| {
+                    let outcome = map_file_result(result, |path| {
+                        let text = std::fs::read_to_string(&path).map_err(|err| err.to_string())?;
+                        let name = s.import_globals_json(&text)?;
+                        Ok(("Globals imported".to_owned(), format!("Imported '{name}'.")))
+                    });
+                    show_file_result(s, outcome, tx);
+                });
+            })
+            .build(p.k)
+            .key("import-globals"),
+        )
+        .child(
+            icon_btn(
+                &icons::DOWNLOAD,
+                "Export active environment",
+                IconButtonVariant::GhostMuted,
+            )
+            .on_press(|s: &mut PostmanState, tx: &mut Tx| {
+                match s.export_active_environment_json() {
+                    Ok(json) => {
+                        let name = s
+                            .active_environment()
+                            .map(|env| env.name.clone())
+                            .unwrap_or_else(|| "environment".to_owned());
+                        let options = FileDialogOptions {
+                            title: "Export environment".to_owned(),
+                            file_name: Some(format!("{name}.postman_environment.json")),
+                            ..FileDialogOptions::default()
+                        }
+                        .filter("Postman environment", &["json"])
+                        .confirm_label("Export");
+                        tx.save_file(options, move |s: &mut PostmanState, result, tx| {
+                            let outcome = map_file_result(result, |path| {
+                                std::fs::write(&path, &json)
+                                    .map(|()| {
+                                        (
+                                            "Environment exported".to_owned(),
+                                            format!("Saved to {}", path.display()),
+                                        )
+                                    })
+                                    .map_err(|err| err.to_string())
+                            });
+                            show_file_result(s, outcome, tx);
+                        });
+                    }
+                    Err(error) => {
+                        s.dialog = Some(Dialog::Message {
+                            title: "Export failed".to_owned(),
+                            body: error,
+                        });
+                        tx.instant();
+                    }
+                }
+            })
+            .build(p.k)
+            .key("export-environment"),
+        )
+        .child(
+            icon_btn(
+                &icons::DOWNLOAD,
+                "Export globals",
+                IconButtonVariant::GhostMuted,
+            )
+            .on_press(|s: &mut PostmanState, tx: &mut Tx| {
+                let json = s.export_globals_json();
+                let options = FileDialogOptions {
+                    title: "Export globals".to_owned(),
+                    file_name: Some("globals.json".to_owned()),
+                    ..FileDialogOptions::default()
+                }
+                .filter("Globals", &["json"])
+                .confirm_label("Export");
+                tx.save_file(options, move |s: &mut PostmanState, result, tx| {
+                    let outcome = map_file_result(result, |path| {
+                        std::fs::write(&path, &json)
+                            .map(|()| {
+                                (
+                                    "Globals exported".to_owned(),
+                                    format!("Saved to {}", path.display()),
+                                )
+                            })
+                            .map_err(|err| err.to_string())
+                    });
+                    show_file_result(s, outcome, tx);
+                });
+            })
+            .build(p.k)
+            .key("export-globals"),
+        )
+        .child(
+            icon_btn(
+                &icons::PLUS,
+                "New environment",
+                IconButtonVariant::GhostMuted,
+            )
+            .on_press(|s: &mut PostmanState| s.open_environment_dialog(None))
+            .build(p.k)
+            .key("new-environment"),
+        );
 
     let env_list = col()
         .key("env-list")

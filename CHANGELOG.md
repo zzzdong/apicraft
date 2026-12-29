@@ -23,7 +23,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - OpenAPI YAML imports tolerate unquoted numeric keys (e.g. response status codes); proxy environment handling prefers `HTTP(S)_PROXY` over `ALL_PROXY` and honors the configured `NO_PROXY` list; HTTP clients are cached across requests until connection settings change.
 
 ### Technical notes
-- 173 unit and headless UI tests.
+- 196 unit and headless UI tests.
 
 ## [0.1.0] - 2026-12-28
 

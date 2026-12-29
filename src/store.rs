@@ -7,8 +7,8 @@ use rune::Waker;
 use serde::{Deserialize, Serialize};
 
 use crate::state::{
-    ApiKeyLocation, AppSettings, AuthSpec, AuthType, BodyType, CookieJar, EnvVarRow, Environment,
-    KvPair, MethodChoice, PostmanState, RequestDraft, RequestHistoryEntry, RequestSpec, RequestTab,
+    AppSettings, AuthSpec, BodyType, CookieJar, EnvVarRow, Environment, KvPair, MethodChoice,
+    PostmanState, RequestDraft, RequestHistoryEntry, RequestSettings, RequestSpec, RequestTab,
     ResponseVariableSource, ResponseVariableSpec, TreeNode, Workspace,
 };
 
@@ -26,6 +26,8 @@ struct KvSnapshot {
     file_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     file_content_type: Option<String>,
+    #[serde(default)]
+    is_secret: bool,
 }
 
 impl KvSnapshot {
@@ -40,6 +42,7 @@ impl KvSnapshot {
                 .map(|p| p.to_string_lossy().to_string()),
             file_name: pair.file_name.clone(),
             file_content_type: pair.file_content_type.clone(),
+            is_secret: pair.is_secret,
         }
     }
 
@@ -51,6 +54,7 @@ impl KvSnapshot {
             file_path: self.file_path.map(PathBuf::from),
             file_name: self.file_name,
             file_content_type: self.file_content_type,
+            is_secret: self.is_secret,
         }
     }
 }
@@ -79,31 +83,39 @@ struct RequestSnapshot {
     #[serde(default)]
     body_type: String,
     #[serde(default)]
+    raw_content_type: String,
+    #[serde(default)]
+    binary_file_path: Option<String>,
+    #[serde(default)]
+    binary_content_type: String,
+    #[serde(default)]
+    graphql_variables: String,
+    #[serde(default)]
     description: String,
     #[serde(default)]
     tags: Vec<String>,
     #[serde(default)]
-    auth_type: String,
+    auth: AuthSpec,
+    #[serde(default = "default_true")]
+    auth_inherit: bool,
     #[serde(default)]
-    auth_username: String,
+    request_settings: RequestSettings,
     #[serde(default)]
-    auth_password: String,
-    #[serde(default)]
-    auth_token: String,
-    #[serde(default)]
-    auth_api_key: String,
-    #[serde(default)]
-    auth_api_key_value: String,
-    #[serde(default)]
-    auth_api_key_location: String,
     script_enabled: bool,
+    #[serde(default)]
     script: String,
     #[serde(default)]
     tests_enabled: bool,
     #[serde(default)]
     tests: String,
     #[serde(default)]
+    examples: Vec<crate::state::SavedExample>,
+    #[serde(default)]
     response_variables: Vec<ResponseVariableSnapshot>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl RequestSnapshot {
@@ -121,6 +133,7 @@ impl RequestSnapshot {
                 RequestTab::Tests => "tests",
                 RequestTab::Variables => "variables",
                 RequestTab::Description => "description",
+                RequestTab::Settings => "settings",
             }
             .to_owned(),
             headers: spec.headers.iter().map(KvSnapshot::from_pair).collect(),
@@ -131,24 +144,24 @@ impl RequestSnapshot {
                 .collect(),
             params: spec.params.iter().map(KvSnapshot::from_pair).collect(),
             body_type: spec.body_type.id().to_owned(),
+            raw_content_type: spec.raw_content_type.clone(),
+            binary_file_path: spec
+                .binary_file_path
+                .as_ref()
+                .map(|path| path.to_string_lossy().to_string()),
+            binary_content_type: spec.binary_content_type.clone(),
+            graphql_variables: spec.graphql_variables.clone(),
             description: spec.description.clone(),
             tags: spec.tags.clone(),
-            auth_type: spec.auth.auth_type.id().to_owned(),
-            auth_username: spec.auth.username.clone(),
-            auth_password: spec.auth.password.clone(),
-            auth_token: spec.auth.token.clone(),
-            auth_api_key: spec.auth.api_key.clone(),
-            auth_api_key_value: spec.auth.api_key_value.clone(),
-            auth_api_key_location: match spec.auth.api_key_location {
-                ApiKeyLocation::Header => "header",
-                ApiKeyLocation::Query => "query",
-            }
-            .to_owned(),
+            auth: spec.auth.clone(),
+            auth_inherit: spec.auth_inherit,
+            request_settings: spec.request_settings.clone(),
             body: spec.body.clone(),
             script_enabled: spec.script_enabled,
             script: spec.script.clone(),
             tests_enabled: spec.tests_enabled,
             tests: spec.tests.clone(),
+            examples: spec.examples.clone(),
             response_variables: spec
                 .response_variables
                 .iter()
@@ -198,6 +211,7 @@ impl RequestSnapshot {
                 "tests" => RequestTab::Tests,
                 "variables" => RequestTab::Variables,
                 "description" => RequestTab::Description,
+                "settings" => RequestTab::Settings,
                 _ => RequestTab::Headers,
             },
             headers: ui_pairs(self.headers),
@@ -205,24 +219,20 @@ impl RequestSnapshot {
             params,
             body_type,
             body: self.body,
+            raw_content_type: self.raw_content_type,
+            binary_file_path: self.binary_file_path.map(PathBuf::from),
+            binary_content_type: self.binary_content_type,
+            graphql_variables: self.graphql_variables,
             description: self.description,
             tags: self.tags,
-            auth: AuthSpec {
-                auth_type: AuthType::from_id(&self.auth_type),
-                username: self.auth_username,
-                password: self.auth_password,
-                token: self.auth_token,
-                api_key: self.auth_api_key,
-                api_key_value: self.auth_api_key_value,
-                api_key_location: match self.auth_api_key_location.as_str() {
-                    "query" => ApiKeyLocation::Query,
-                    _ => ApiKeyLocation::Header,
-                },
-            },
+            auth: self.auth,
+            auth_inherit: self.auth_inherit,
+            request_settings: self.request_settings,
             script_enabled: self.script_enabled,
             script: self.script,
             tests_enabled: self.tests_enabled,
             tests: self.tests,
+            examples: self.examples,
             response_variables: self
                 .response_variables
                 .into_iter()
@@ -260,6 +270,28 @@ struct TreeNodeSnapshot {
     children: Vec<TreeNodeSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     draft: Option<RequestSnapshot>,
+    #[serde(default)]
+    variables: Vec<KvSnapshot>,
+    #[serde(default)]
+    pre_script: String,
+    #[serde(default)]
+    test_script: String,
+    #[serde(default)]
+    auth: AuthSpec,
+}
+
+fn rows_to_snapshots(rows: &[EnvVarRow]) -> Vec<KvSnapshot> {
+    rows.iter()
+        .map(|row| KvSnapshot::from_pair(&row.to_pair()))
+        .collect()
+}
+
+fn snapshots_to_rows(snaps: Vec<KvSnapshot>) -> Vec<EnvVarRow> {
+    snaps
+        .into_iter()
+        .map(KvSnapshot::into_pair)
+        .map(EnvVarRow::from)
+        .collect()
 }
 
 impl TreeNodeSnapshot {
@@ -270,6 +302,10 @@ impl TreeNodeSnapshot {
                 name,
                 expanded,
                 children,
+                variables,
+                pre_script,
+                test_script,
+                auth,
             } => Self {
                 id: *id,
                 name: name.clone(),
@@ -277,6 +313,10 @@ impl TreeNodeSnapshot {
                 expanded: Some(*expanded),
                 children: children.iter().map(Self::from_node).collect(),
                 draft: None,
+                variables: rows_to_snapshots(variables),
+                pre_script: pre_script.text.clone(),
+                test_script: test_script.text.clone(),
+                auth: auth.to_spec(),
             },
             TreeNode::Request { id, name, draft } => Self {
                 id: *id,
@@ -285,6 +325,10 @@ impl TreeNodeSnapshot {
                 expanded: None,
                 children: Vec::new(),
                 draft: Some(RequestSnapshot::from_spec(&draft.to_spec())),
+                variables: Vec::new(),
+                pre_script: String::new(),
+                test_script: String::new(),
+                auth: AuthSpec::default(),
             },
         }
     }
@@ -301,6 +345,10 @@ impl TreeNodeSnapshot {
                 name: self.name,
                 expanded: self.expanded.unwrap_or(true),
                 children,
+                variables: snapshots_to_rows(self.variables),
+                pre_script: rune::TextEdit::new(self.pre_script),
+                test_script: rune::TextEdit::new(self.test_script),
+                auth: crate::state::AuthConfig::from_spec(&self.auth),
             });
         }
         let snap = self
@@ -338,6 +386,14 @@ struct WorkspaceSnapshot {
     tree: Vec<TreeNodeSnapshot>,
     #[serde(default)]
     environments: Vec<EnvironmentSnapshot>,
+    #[serde(default)]
+    variables: Vec<KvSnapshot>,
+    #[serde(default)]
+    pre_script: String,
+    #[serde(default)]
+    test_script: String,
+    #[serde(default)]
+    auth: AuthSpec,
 }
 
 impl WorkspaceSnapshot {
@@ -352,13 +408,13 @@ impl WorkspaceSnapshot {
                 .map(|env| EnvironmentSnapshot {
                     id: env.id,
                     name: env.name.clone(),
-                    vars: env
-                        .vars
-                        .iter()
-                        .map(|row| KvSnapshot::from_pair(&row.to_pair()))
-                        .collect(),
+                    vars: rows_to_snapshots(&env.vars),
                 })
                 .collect(),
+            variables: rows_to_snapshots(&ws.variables),
+            pre_script: ws.pre_script.text.clone(),
+            test_script: ws.test_script.text.clone(),
+            auth: ws.auth.to_spec(),
         }
     }
 
@@ -374,12 +430,7 @@ impl WorkspaceSnapshot {
             .map(|env| Environment {
                 id: env.id,
                 name: env.name,
-                vars: env
-                    .vars
-                    .into_iter()
-                    .map(KvSnapshot::into_pair)
-                    .map(EnvVarRow::from)
-                    .collect(),
+                vars: snapshots_to_rows(env.vars),
             })
             .collect();
         Ok(Workspace {
@@ -387,6 +438,10 @@ impl WorkspaceSnapshot {
             name: self.name,
             tree,
             environments,
+            variables: snapshots_to_rows(self.variables),
+            pre_script: rune::TextEdit::new(self.pre_script),
+            test_script: rune::TextEdit::new(self.test_script),
+            auth: crate::state::AuthConfig::from_spec(&self.auth),
         })
     }
 
@@ -416,6 +471,8 @@ struct StateFile {
     active_workspace_id: u64,
     active_environment_id: Option<u64>,
     workspaces: Vec<WorkspaceSnapshot>,
+    #[serde(default)]
+    globals: Vec<KvSnapshot>,
     #[serde(default)]
     cookie_jar: CookieJar,
     #[serde(default)]
@@ -477,6 +534,7 @@ impl PostmanState {
                 .iter()
                 .map(WorkspaceSnapshot::from_workspace)
                 .collect(),
+            globals: rows_to_snapshots(&self.globals),
             cookie_jar: self.cookie_jar.clone(),
             history: self.history.clone(),
             next_history_id: self.next_history_id,
@@ -526,6 +584,7 @@ impl PostmanState {
         self.workspaces = workspaces;
         self.next_id = next_id;
         self.settings = file.settings;
+        self.globals = snapshots_to_rows(file.globals);
         self.cookie_jar = file.cookie_jar;
         self.history = file.history;
         self.next_history_id = file
@@ -759,6 +818,7 @@ mod tests {
                 status: 200,
                 reason: "OK".into(),
                 body: "secret response".into(),
+                raw_body: Vec::new(),
                 bytes_received: 15,
                 body_file: None,
                 headers: vec![],

@@ -13,6 +13,7 @@ pub const SCRIPT_TIME_LIMIT: Duration = Duration::from_millis(250);
 /// Reachable heap budget for a pre-request script (64 MiB).
 pub const SCRIPT_MEMORY_LIMIT: usize = 64 << 20;
 
+pub mod auth;
 pub mod draft;
 pub mod http;
 pub mod method;
@@ -21,17 +22,22 @@ pub mod spec;
 #[cfg(test)]
 mod tests;
 pub mod tree;
+pub mod variables;
 
 pub use draft::*;
 pub use method::MethodChoice;
 pub use settings::{AppSettings, ProxyMode, SettingsDraft};
-pub use spec::{AuthSpec, CompiledRequest, KvPair, RequestSpec, ResponseVariableSpec};
+pub use spec::{
+    AuthSpec, CompiledRequest, KvPair, OAuthGrant, RequestSettings, RequestSpec,
+    ResponseVariableSpec,
+};
 pub use tree::{DragItem, DragTarget, TreeNode};
 use tree::{
     clone_tree_node, collect_request_ids, find_draft, find_draft_mut, find_node, find_node_mut,
     first_request_id, for_each_draft_mut, insert_after, insert_node, insert_node_before,
     is_descendant, remove_node,
 };
+pub use variables::{VariableMutation, VariableScope, VariableScopes};
 
 /// One environment with its key/value variables.
 pub struct Environment {
@@ -60,9 +66,67 @@ pub struct Workspace {
     pub name: String,
     pub tree: Vec<TreeNode>,
     pub environments: Vec<Environment>,
+    /// Collection-level variables (below environment, above globals).
+    pub variables: Vec<EnvVarRow>,
+    pub pre_script: TextEdit,
+    pub test_script: TextEdit,
+    /// Collection-level default auth inherited by requests without explicit auth.
+    pub auth: AuthConfig,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VariableDialogTarget {
+    Globals,
+    Collection,
+    Folder(u64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BulkTarget {
+    Headers,
+    QueryParams,
+    BodyParams,
 }
 
 pub enum Dialog {
+    Variables {
+        title: String,
+        target: VariableDialogTarget,
+        vars: Vec<EnvVarRow>,
+    },
+    FolderSettings {
+        id: u64,
+        name: String,
+        vars: Vec<EnvVarRow>,
+        pre_script: Box<TextEdit>,
+        test_script: Box<TextEdit>,
+        auth: AuthConfig,
+        auth_picker: PickerState,
+        api_key_picker: PickerState,
+    },
+    CollectionSettings {
+        vars: Vec<EnvVarRow>,
+        pre_script: Box<TextEdit>,
+        test_script: Box<TextEdit>,
+        auth: AuthConfig,
+        auth_picker: PickerState,
+        api_key_picker: PickerState,
+    },
+    BulkEdit {
+        title: String,
+        target: BulkTarget,
+        text: Box<TextEdit>,
+    },
+    RunnerSetup {
+        node_id: u64,
+        title: String,
+        iterations: TextEdit,
+        data_file: TextEdit,
+        delay_ms: TextEdit,
+        retries: TextEdit,
+        fail_fast: bool,
+    },
     WorkspaceName {
         editing_id: Option<u64>,
         name: TextEdit,
@@ -116,6 +180,8 @@ pub struct PostmanState {
     pub workspaces: Vec<Workspace>,
     pub active_workspace_id: u64,
     pub active_environment_id: Option<u64>,
+    /// Global variables shared across workspaces.
+    pub globals: Vec<EnvVarRow>,
     pub selected_node: Option<u64>,
     pub open_tabs: Vec<u64>,
     pub active_request_id: u64,
@@ -149,10 +215,16 @@ pub struct PostmanState {
     pub collection_search: TextEdit,
     /// Request history filter text.
     pub history_search: TextEdit,
+    /// Response body search text.
+    pub response_search: TextEdit,
+    /// Picker state for inserting variables into the request URL.
+    pub variable_picker: PickerState,
     /// Latest-wins in-flight collection run.
     pub runner_latest: crate::runner::RunnerLatest,
     pub runner_running: bool,
     pub runner_summary: Option<crate::runner::RunSummary>,
+    pub runner_config: crate::runner::RunnerConfig,
+    pub runner_progress: std::sync::Arc<std::sync::Mutex<crate::runner::RunnerProgress>>,
     pub(crate) runner_cancel: Option<tokio_util::sync::CancellationToken>,
 }
 
@@ -179,8 +251,10 @@ pub enum ResponseTab {
     #[default]
     Formatted,
     Raw,
+    Compare,
     Headers,
     Tests,
+    Examples,
 }
 
 /// Sidebar tab selection.
@@ -229,6 +303,7 @@ impl Default for PostmanState {
             workspaces: Vec::new(),
             active_workspace_id: 0,
             active_environment_id: None,
+            globals: Vec::new(),
             selected_node: None,
             open_tabs: Vec::new(),
             active_request_id: 0,
@@ -252,9 +327,15 @@ impl Default for PostmanState {
             drag_target: None,
             collection_search: TextEdit::new(""),
             history_search: TextEdit::new(""),
+            response_search: TextEdit::new(""),
+            variable_picker: PickerState::new(),
             runner_latest: rune::Latest::default(),
             runner_running: false,
             runner_summary: None,
+            runner_config: crate::runner::RunnerConfig::default(),
+            runner_progress: std::sync::Arc::new(std::sync::Mutex::new(
+                crate::runner::RunnerProgress::default(),
+            )),
             runner_cancel: None,
         };
 
@@ -286,27 +367,30 @@ impl Default for PostmanState {
                 EnvVarRow::new("token", "local-token"),
             ],
         };
+        let mut getting_started = TreeNode::new_folder(folder_id, "Getting started", true);
+        if let TreeNode::Folder { children, .. } = &mut getting_started {
+            *children = vec![
+                TreeNode::Request {
+                    id: get_id,
+                    name: "Get hello".to_owned(),
+                    draft: Box::new(get),
+                },
+                TreeNode::Request {
+                    id: post_id,
+                    name: "Post echo".to_owned(),
+                    draft: Box::new(post),
+                },
+            ];
+        }
         let workspace = Workspace {
             id: ws_id,
             name: "Default".to_owned(),
-            tree: vec![TreeNode::Folder {
-                id: folder_id,
-                name: "Getting started".to_owned(),
-                expanded: true,
-                children: vec![
-                    TreeNode::Request {
-                        id: get_id,
-                        name: "Get hello".to_owned(),
-                        draft: Box::new(get),
-                    },
-                    TreeNode::Request {
-                        id: post_id,
-                        name: "Post echo".to_owned(),
-                        draft: Box::new(post),
-                    },
-                ],
-            }],
+            tree: vec![getting_started],
             environments: vec![env],
+            variables: Vec::new(),
+            pre_script: TextEdit::new(""),
+            test_script: TextEdit::new(""),
+            auth: AuthConfig::default(),
         };
         state.workspaces.push(workspace);
         state.active_workspace_id = ws_id;
@@ -369,6 +453,157 @@ impl PostmanState {
             .unwrap_or_default()
     }
 
+    pub fn global_variables(&self) -> Vec<(String, String)> {
+        crate::state::variables::rows_to_pairs(&self.globals)
+    }
+
+    pub fn collection_variables(&self) -> Vec<(String, String)> {
+        crate::state::variables::rows_to_pairs(&self.active_workspace().variables)
+    }
+
+    /// Names of variables marked secret across all scopes (for UI masking).
+    pub fn secret_variable_names(&self) -> Vec<String> {
+        fn collect_rows(rows: &[EnvVarRow], out: &mut Vec<String>) {
+            for row in rows {
+                if row.is_secret {
+                    let name = row.name.text.trim();
+                    if !name.is_empty() && !out.iter().any(|seen| seen == name) {
+                        out.push(name.to_owned());
+                    }
+                }
+            }
+        }
+        fn collect_tree(nodes: &[TreeNode], out: &mut Vec<String>) {
+            for node in nodes {
+                if let TreeNode::Folder {
+                    children,
+                    variables,
+                    ..
+                } = node
+                {
+                    collect_rows(variables, out);
+                    collect_tree(children, out);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        collect_rows(&self.globals, &mut out);
+        collect_rows(&self.active_workspace().variables, &mut out);
+        if let Some(env) = self.active_environment() {
+            collect_rows(&env.vars, &mut out);
+        }
+        collect_tree(&self.active_workspace().tree, &mut out);
+        out
+    }
+
+    /// Resolves folder/collection variables, scripts and auth inherited by a request.
+    pub fn request_inheritance(
+        &self,
+        request_id: u64,
+    ) -> crate::state::variables::RequestInheritance {
+        let workspace = self.active_workspace();
+        let collection_auth =
+            (workspace.auth.auth_type != AuthType::None).then(|| workspace.auth.to_spec());
+        crate::state::variables::resolve_inheritance(
+            &workspace.tree,
+            &workspace.pre_script.text,
+            &workspace.test_script.text,
+            collection_auth,
+            request_id,
+        )
+    }
+
+    /// Builds the layered variable scopes for a draft before running scripts.
+    pub fn build_variable_scopes(
+        &self,
+        draft: &RequestDraft,
+        inheritance: &crate::state::variables::RequestInheritance,
+    ) -> VariableScopes {
+        VariableScopes {
+            globals: self.global_variables(),
+            collection: self.collection_variables(),
+            folder: inheritance.folder_variables.clone(),
+            environment: self.active_environment_vars(),
+            local: draft.extracted_variables.clone(),
+        }
+    }
+
+    /// Applies persistent variable mutations from scripts to globals/collection/environment/folder.
+    pub fn apply_variable_mutations(
+        &mut self,
+        mutations: &[VariableMutation],
+        request_id: Option<u64>,
+    ) {
+        for mutation in mutations {
+            match mutation.scope {
+                VariableScope::Global => {
+                    crate::state::variables::apply_mutation_to_rows(&mut self.globals, mutation);
+                }
+                VariableScope::Collection => {
+                    crate::state::variables::apply_mutation_to_rows(
+                        &mut self.active_workspace_mut().variables,
+                        mutation,
+                    );
+                }
+                VariableScope::Environment => {
+                    let env_id = self.active_environment_id;
+                    let updated = if let Some(env_id) = env_id {
+                        if let Some(env) = self
+                            .active_workspace_mut()
+                            .environments
+                            .iter_mut()
+                            .find(|env| env.id == env_id)
+                        {
+                            crate::state::variables::apply_mutation_to_rows(
+                                &mut env.vars,
+                                mutation,
+                            );
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if !updated && mutation.value.is_some() {
+                        let new_id = self.take_id();
+                        let env = Environment {
+                            id: new_id,
+                            name: "Default environment".to_owned(),
+                            vars: vec![EnvVarRow::new("", "")],
+                        };
+                        self.active_workspace_mut().environments.push(env);
+                        self.active_environment_id = Some(new_id);
+                        if let Some(env) = self
+                            .active_workspace_mut()
+                            .environments
+                            .iter_mut()
+                            .find(|env| env.id == new_id)
+                        {
+                            crate::state::variables::apply_mutation_to_rows(
+                                &mut env.vars,
+                                mutation,
+                            );
+                        }
+                    }
+                }
+                VariableScope::Folder => {
+                    if let Some(request_id) = request_id
+                        && let Some(folder_id) = crate::state::tree::containing_folder(
+                            &self.active_workspace().tree,
+                            request_id,
+                        )
+                        && let Some(TreeNode::Folder { variables, .. }) =
+                            find_node_mut(&mut self.active_workspace_mut().tree, folder_id)
+                    {
+                        crate::state::variables::apply_mutation_to_rows(variables, mutation);
+                    }
+                }
+                VariableScope::Local => {}
+            }
+        }
+    }
+
     pub fn active_draft(&self) -> Option<&RequestDraft> {
         let id = self.active_request_id;
         find_draft(&self.active_workspace().tree, id)
@@ -390,20 +625,29 @@ impl PostmanState {
     }
 
     pub fn send_active(&mut self, tx: &mut Tx) {
-        let mut vars = self.active_environment_vars();
-        if let Some(draft) = self.active_draft() {
-            vars.extend(draft.extracted_variables.iter().cloned());
-        }
+        let request_id = self.active_request_id;
+        let inheritance = self.request_inheritance(request_id);
+        let scopes = {
+            let Some(draft) = self.active_draft() else {
+                return;
+            };
+            self.build_variable_scopes(draft, &inheritance)
+        };
         let settings = self.settings.clone();
-        let cookie_jar = self.cookie_jar.clone();
-        if let Some(draft) = self.active_draft_mut() {
-            draft.send(&vars, Some(cookie_jar), settings, tx);
-        }
+        let cookie_jar = Some(self.cookie_jar.clone());
+        let mutations = if let Some(draft) = self.active_draft_mut() {
+            draft.send(scopes, &inheritance, cookie_jar, settings, tx)
+        } else {
+            Vec::new()
+        };
+        self.apply_variable_mutations(&mutations, Some(request_id));
     }
 
     /// Poll every draft; multiple tabs may have independent in-flight requests.
     pub fn poll_all(&mut self, tx: &mut Tx) -> bool {
         let mut changed = self.poll_runner();
+        let mut pending_cookies: Vec<(String, String)> = Vec::new();
+        let mut pending_mutations: Vec<VariableMutation> = Vec::new();
         for workspace in &mut self.workspaces {
             for_each_draft_mut(&mut workspace.tree, &mut |draft| {
                 let outcome = draft.poll_latest(self.next_history_id, tx);
@@ -416,15 +660,16 @@ impl PostmanState {
                     }
                     self.history.push(entry);
                 }
-                // Process every Set-Cookie seen during the request (including redirect hops),
-                // scoped to the URL of the response that set it.
-                for (url, value) in &outcome.cookies {
-                    if let Some(cookie) = Cookie::parse(value, url) {
-                        self.cookie_jar.set_cookie(cookie);
-                    }
-                }
+                pending_cookies.extend(outcome.cookies);
+                pending_mutations.extend(outcome.variable_mutations);
             });
         }
+        for (url, value) in &pending_cookies {
+            if let Some(cookie) = Cookie::parse(value, url) {
+                self.cookie_jar.set_cookie(cookie);
+            }
+        }
+        self.apply_variable_mutations(&pending_mutations, None);
         changed
     }
 
@@ -496,12 +741,7 @@ impl PostmanState {
 
     pub fn new_folder(&mut self, parent_folder_id: Option<u64>) {
         let id = self.take_id();
-        let node = TreeNode::Folder {
-            id,
-            name: "New folder".to_owned(),
-            expanded: true,
-            children: Vec::new(),
-        };
+        let node = TreeNode::new_folder(id, "New folder", true);
         let _ = insert_node(
             &mut self.active_workspace_mut().tree,
             parent_folder_id,
@@ -560,20 +800,23 @@ impl PostmanState {
         let folder_id = self.take_id();
         let request_id = self.take_id();
         let draft = Box::new(self.make_draft("Untitled request"));
+        let mut collection_folder = TreeNode::new_folder(folder_id, "Collection", true);
+        if let TreeNode::Folder { children, .. } = &mut collection_folder {
+            *children = vec![TreeNode::Request {
+                id: request_id,
+                name: "Untitled request".to_owned(),
+                draft,
+            }];
+        }
         let workspace = Workspace {
             id,
             name,
-            tree: vec![TreeNode::Folder {
-                id: folder_id,
-                name: "Collection".to_owned(),
-                expanded: true,
-                children: vec![TreeNode::Request {
-                    id: request_id,
-                    name: "Untitled request".to_owned(),
-                    draft,
-                }],
-            }],
+            tree: vec![collection_folder],
             environments: Vec::new(),
+            variables: Vec::new(),
+            pre_script: TextEdit::new(""),
+            test_script: TextEdit::new(""),
+            auth: AuthConfig::default(),
         };
         self.workspaces.push(workspace);
         self.switch_workspace(id);
@@ -852,6 +1095,162 @@ impl PostmanState {
         });
     }
 
+    pub fn export_active_environment_json(&self) -> Result<String, String> {
+        let env = self
+            .active_environment()
+            .ok_or_else(|| "No active environment selected.".to_owned())?;
+        Ok(export_variable_rows_json(&env.name, &env.vars))
+    }
+
+    pub fn export_globals_json(&self) -> String {
+        export_variable_rows_json("Globals", &self.globals)
+    }
+
+    pub fn import_environment_json(&mut self, text: &str) -> Result<String, String> {
+        let (name, rows) = parse_variable_rows_json(text)?;
+        let env_id = self.take_id();
+        let env = Environment {
+            id: env_id,
+            name,
+            vars: if rows.is_empty() {
+                vec![EnvVarRow::new("", "")]
+            } else {
+                rows
+            },
+        };
+        let env_name = env.name.clone();
+        self.active_workspace_mut().environments.push(env);
+        self.active_environment_id = Some(env_id);
+        Ok(env_name)
+    }
+
+    pub fn import_globals_json(&mut self, text: &str) -> Result<String, String> {
+        let (name, rows) = parse_variable_rows_json(text)?;
+        self.globals = if rows.is_empty() {
+            vec![EnvVarRow::new("", "")]
+        } else {
+            rows
+        };
+        Ok(name)
+    }
+
+    pub fn open_variables_dialog(&mut self, target: VariableDialogTarget) {
+        let (title, vars) = match target {
+            VariableDialogTarget::Globals => ("Globals".to_owned(), self.globals.clone()),
+            VariableDialogTarget::Collection => (
+                "Collection variables".to_owned(),
+                self.active_workspace().variables.clone(),
+            ),
+            VariableDialogTarget::Folder(id) => {
+                let name = find_node(&self.active_workspace().tree, id)
+                    .map(|node| node.name().to_owned())
+                    .unwrap_or_else(|| "Folder".to_owned());
+                let vars = match find_node(&self.active_workspace().tree, id) {
+                    Some(TreeNode::Folder { variables, .. }) => variables.clone(),
+                    _ => Vec::new(),
+                };
+                (format!("Variables - {name}"), vars)
+            }
+        };
+        let vars = if vars.is_empty() {
+            vec![EnvVarRow::new("", "")]
+        } else {
+            vars
+        };
+        self.dialog = Some(Dialog::Variables {
+            title,
+            target,
+            vars,
+        });
+    }
+
+    pub fn open_folder_settings(&mut self, id: u64) {
+        let Some(TreeNode::Folder {
+            name,
+            variables,
+            pre_script,
+            test_script,
+            auth,
+            ..
+        }) = find_node(&self.active_workspace().tree, id)
+        else {
+            return;
+        };
+        let vars = if variables.is_empty() {
+            vec![EnvVarRow::new("", "")]
+        } else {
+            variables.clone()
+        };
+        self.dialog = Some(Dialog::FolderSettings {
+            id,
+            name: name.clone(),
+            vars,
+            pre_script: Box::new(pre_script.clone()),
+            test_script: Box::new(test_script.clone()),
+            auth: auth.clone(),
+            auth_picker: PickerState::new(),
+            api_key_picker: PickerState::new(),
+        });
+    }
+
+    pub fn open_collection_settings(&mut self) {
+        let workspace = self.active_workspace();
+        let vars = if workspace.variables.is_empty() {
+            vec![EnvVarRow::new("", "")]
+        } else {
+            workspace.variables.clone()
+        };
+        self.dialog = Some(Dialog::CollectionSettings {
+            vars,
+            pre_script: Box::new(workspace.pre_script.clone()),
+            test_script: Box::new(workspace.test_script.clone()),
+            auth: workspace.auth.clone(),
+            auth_picker: PickerState::new(),
+            api_key_picker: PickerState::new(),
+        });
+    }
+
+    pub fn open_bulk_edit(&mut self, target: BulkTarget) {
+        let Some(draft) = self.active_draft() else {
+            return;
+        };
+        let (title, text) = match target {
+            BulkTarget::Headers => (
+                "Bulk edit headers",
+                draft::rows_to_bulk_headers(&draft.headers),
+            ),
+            BulkTarget::QueryParams => (
+                "Bulk edit query parameters",
+                draft::rows_to_bulk_params(&draft.query_params),
+            ),
+            BulkTarget::BodyParams => (
+                "Bulk edit body form fields",
+                draft::rows_to_bulk_params(&draft.params),
+            ),
+        };
+        self.dialog = Some(Dialog::BulkEdit {
+            title: title.to_owned(),
+            target,
+            text: Box::new(TextEdit::new(text)),
+        });
+    }
+
+    pub fn open_runner_setup(&mut self, node_id: u64) {
+        let title = find_node(&self.active_workspace().tree, node_id)
+            .map(|node| format!("Run: {}", node.name()))
+            .unwrap_or_else(|| "Run".to_owned());
+        let config = &self.runner_config;
+        self.dialog = Some(Dialog::RunnerSetup {
+            node_id,
+            title,
+            iterations: TextEdit::new(config.iterations.max(1).to_string()),
+            data_file: TextEdit::new(config.data_file.as_str()),
+            delay_ms: TextEdit::new(config.delay_ms.to_string()),
+            retries: TextEdit::new(config.retries.to_string()),
+            fail_fast: config.fail_fast,
+        });
+    }
+
     pub fn commit_dialog(&mut self) {
         let Some(dialog) = self.dialog.take() else {
             return;
@@ -904,6 +1303,92 @@ impl PostmanState {
                         self.update_environment(id, name, vars);
                     }
                 }
+            }
+            Dialog::Variables { target, vars, .. } => match target {
+                VariableDialogTarget::Globals => self.globals = vars,
+                VariableDialogTarget::Collection => {
+                    self.active_workspace_mut().variables = vars;
+                }
+                VariableDialogTarget::Folder(id) => {
+                    if let Some(TreeNode::Folder { variables, .. }) =
+                        find_node_mut(&mut self.active_workspace_mut().tree, id)
+                    {
+                        *variables = vars;
+                    }
+                }
+            },
+            Dialog::FolderSettings {
+                id,
+                name,
+                vars,
+                pre_script,
+                test_script,
+                auth,
+                ..
+            } => {
+                if let Some(TreeNode::Folder {
+                    name: slot,
+                    variables,
+                    pre_script: pre_slot,
+                    test_script: test_slot,
+                    auth: auth_slot,
+                    ..
+                }) = find_node_mut(&mut self.active_workspace_mut().tree, id)
+                {
+                    if !name.trim().is_empty() {
+                        *slot = name.trim().to_owned();
+                    }
+                    *variables = vars;
+                    *pre_slot = *pre_script;
+                    *test_slot = *test_script;
+                    *auth_slot = auth;
+                }
+            }
+            Dialog::CollectionSettings {
+                vars,
+                pre_script,
+                test_script,
+                auth,
+                ..
+            } => {
+                let workspace = self.active_workspace_mut();
+                workspace.variables = vars;
+                workspace.pre_script = *pre_script;
+                workspace.test_script = *test_script;
+                workspace.auth = auth;
+            }
+            Dialog::BulkEdit { target, text, .. } => {
+                if let Some(draft) = self.active_draft_mut() {
+                    match target {
+                        BulkTarget::Headers => {
+                            draft.headers = parse_bulk_headers(&text.text);
+                        }
+                        BulkTarget::QueryParams => {
+                            draft.query_params = parse_bulk_params(&text.text);
+                        }
+                        BulkTarget::BodyParams => {
+                            draft.params = parse_bulk_params(&text.text);
+                        }
+                    }
+                }
+            }
+            Dialog::RunnerSetup {
+                node_id,
+                iterations,
+                data_file,
+                delay_ms,
+                retries,
+                fail_fast,
+                ..
+            } => {
+                self.runner_config = crate::runner::RunnerConfig {
+                    iterations: iterations.text.trim().parse::<u32>().unwrap_or(1).max(1),
+                    data_file: data_file.text.trim().to_owned(),
+                    delay_ms: delay_ms.text.trim().parse::<u64>().unwrap_or(0),
+                    fail_fast,
+                    retries: retries.text.trim().parse::<u32>().unwrap_or(0),
+                };
+                self.start_node_run(node_id);
             }
             Dialog::Settings(draft) => self.settings = draft.apply(),
             Dialog::Import { .. }
@@ -984,15 +1469,7 @@ impl PostmanState {
             draft.body_type = request.body_type;
             draft.body = TextEdit::new(request.body);
             if let Some(auth) = request.auth {
-                draft.auth = AuthConfig {
-                    auth_type: auth.auth_type,
-                    username: TextEdit::new(auth.username),
-                    password: TextEdit::new(auth.password),
-                    token: TextEdit::new(auth.token),
-                    api_key: TextEdit::new(auth.api_key),
-                    api_key_value: TextEdit::new(auth.api_key_value),
-                    api_key_location: auth.api_key_location,
-                };
+                draft.auth = AuthConfig::from_spec(&auth);
             }
             if let Some(description) = request.description {
                 draft.description = TextEdit::new(description);
@@ -1075,6 +1552,72 @@ impl PostmanState {
         );
         options
     }
+}
+
+fn export_variable_rows_json(name: &str, rows: &[EnvVarRow]) -> String {
+    let values: Vec<serde_json::Value> = rows
+        .iter()
+        .filter(|row| !row.name.text.trim().is_empty())
+        .map(|row| {
+            serde_json::json!({
+                "key": row.name.text.trim(),
+                "value": row.value.text,
+                "enabled": true,
+                "type": if row.is_secret { "secret" } else { "default" },
+            })
+        })
+        .collect();
+    serde_json::to_string_pretty(&serde_json::json!({
+        "name": name,
+        "values": values,
+    }))
+    .unwrap_or_else(|_| "{}".to_owned())
+}
+
+fn parse_variable_rows_json(text: &str) -> Result<(String, Vec<EnvVarRow>), String> {
+    let value: serde_json::Value =
+        serde_json::from_str(text).map_err(|err| format!("Invalid environment JSON: {err}"))?;
+    let name = value
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("Imported environment")
+        .to_owned();
+    let entries = value
+        .get("values")
+        .or_else(|| value.get("variables"))
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| "Environment JSON must contain a 'values' array.".to_owned())?;
+    let mut rows = Vec::new();
+    for entry in entries {
+        if entry.get("enabled").and_then(serde_json::Value::as_bool) == Some(false) {
+            continue;
+        }
+        let key = entry
+            .get("key")
+            .or_else(|| entry.get("name"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if key.is_empty() {
+            continue;
+        }
+        let raw_value = entry
+            .get("value")
+            .map(|value| match value {
+                serde_json::Value::String(text) => text.clone(),
+                serde_json::Value::Null => String::new(),
+                other => other.to_string(),
+            })
+            .unwrap_or_default();
+        let secret = entry
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("secret"));
+        let mut row = EnvVarRow::new(key, raw_value);
+        row.is_secret = secret;
+        rows.push(row);
+    }
+    Ok((name, rows))
 }
 
 fn cancel_subtree_drafts(node: &mut TreeNode) {

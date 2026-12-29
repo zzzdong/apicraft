@@ -292,15 +292,9 @@ pub fn generate(spec: &RequestSpec, vars: &[(String, String)]) -> String {
         && !headers
             .iter()
             .any(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+        && let Some(content_type) = spec.body_content_type(None)
     {
-        if let Some(content_type) = spec.body_type.content_type() {
-            headers.push(("Content-Type".to_owned(), content_type.to_owned()));
-        } else if spec.method.sends_body() {
-            headers.push((
-                "Content-Type".to_owned(),
-                "text/plain; charset=utf-8".to_owned(),
-            ));
-        }
+        headers.push(("Content-Type".to_owned(), content_type));
     }
     let url = &head.url;
     let mut parts = vec![

@@ -51,6 +51,8 @@ pub(super) fn generate_node(spec: &RequestSpec, vars: &[(String, String)]) -> St
             | BodyType::Html
             | BodyType::JavaScript
             | BodyType::RawText
+            | BodyType::Graphql
+            | BodyType::Binary
             | BodyType::None => {
                 lines.push(format!(
                     "  body: `{}`,",

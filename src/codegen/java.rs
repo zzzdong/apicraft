@@ -93,6 +93,8 @@ fn body_expr_java(
         | BodyType::Html
         | BodyType::JavaScript
         | BodyType::RawText
+        | BodyType::Graphql
+        | BodyType::Binary
         | BodyType::None => {
             let body = java_escape(&substitute_variables(&spec.body, vars));
             Some(format!("HttpRequest.BodyPublishers.ofString(\"{body}\")"))

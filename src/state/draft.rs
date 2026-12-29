@@ -9,9 +9,14 @@ use rune::{Latest, TextEdit, Tx, Waker};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
-use crate::state::http::{HttpOutcome, execute_http, run_post_response_script};
+use crate::state::http::{
+    HttpOutcome, ScriptRequestInfo, ScriptResponseInfo, execute_http, run_post_response_script_with,
+};
+use crate::state::variables::{RequestInheritance, set_pair};
 use crate::state::{
-    AppSettings, AuthSpec, CompiledRequest, KvPair, MethodChoice, RequestSpec, ResponseVariableSpec,
+    AppSettings, AuthSpec, CompiledRequest, KvPair, MethodChoice, OAuthGrant, ProxyMode,
+    RequestSettings, RequestSpec, ResponseVariableSpec, VariableMutation, VariableScope,
+    VariableScopes,
 };
 use ::http::Uri;
 
@@ -26,10 +31,11 @@ pub enum RequestTab {
     Tests,
     Variables,
     Description,
+    Settings,
 }
 
 impl RequestTab {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Headers,
         Self::Body,
         Self::Script,
@@ -38,6 +44,7 @@ impl RequestTab {
         Self::Tests,
         Self::Variables,
         Self::Description,
+        Self::Settings,
     ];
 
     pub const fn key(self) -> &'static str {
@@ -50,6 +57,7 @@ impl RequestTab {
             Self::Tests => "tab-tests",
             Self::Variables => "tab-variables",
             Self::Description => "tab-description",
+            Self::Settings => "tab-settings",
         }
     }
 
@@ -63,6 +71,7 @@ impl RequestTab {
             Self::Tests => "Tests",
             Self::Variables => "Response Variables",
             Self::Description => "Description",
+            Self::Settings => "Settings",
         }
     }
 }
@@ -87,10 +96,14 @@ pub enum BodyType {
     JavaScript,
     /// Plain text, `text/plain; charset=utf-8`.
     RawText,
+    /// GraphQL request: body is the query and variables are JSON text.
+    Graphql,
+    /// Raw binary contents of a local file.
+    Binary,
 }
 
 impl BodyType {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 10] = [
         Self::None,
         Self::UrlEncoded,
         Self::MultipartForm,
@@ -99,6 +112,8 @@ impl BodyType {
         Self::Html,
         Self::JavaScript,
         Self::RawText,
+        Self::Graphql,
+        Self::Binary,
     ];
 
     #[allow(dead_code)]
@@ -112,6 +127,8 @@ impl BodyType {
             Self::Html => "body-type-html",
             Self::JavaScript => "body-type-javascript",
             Self::RawText => "body-type-text",
+            Self::Graphql => "body-type-graphql",
+            Self::Binary => "body-type-binary",
         }
     }
 
@@ -125,6 +142,8 @@ impl BodyType {
             Self::Html => "text/html",
             Self::JavaScript => "application/javascript",
             Self::RawText => "text/plain",
+            Self::Graphql => "GraphQL",
+            Self::Binary => "Binary file",
         }
     }
 
@@ -138,6 +157,8 @@ impl BodyType {
             Self::Html => "html",
             Self::JavaScript => "javascript",
             Self::RawText => "text",
+            Self::Graphql => "graphql",
+            Self::Binary => "binary",
         }
     }
 
@@ -150,6 +171,8 @@ impl BodyType {
             "html" => Self::Html,
             "javascript" => Self::JavaScript,
             "text" => Self::RawText,
+            "graphql" => Self::Graphql,
+            "binary" => Self::Binary,
             _ => Self::None,
         }
     }
@@ -165,6 +188,8 @@ impl BodyType {
                 | Self::Html
                 | Self::JavaScript
                 | Self::RawText
+                | Self::Graphql
+                | Self::Binary
         )
     }
 
@@ -178,6 +203,8 @@ impl BodyType {
             Self::Html => Some("text/html; charset=utf-8"),
             Self::JavaScript => Some("application/javascript"),
             Self::RawText => Some("text/plain; charset=utf-8"),
+            Self::Graphql => Some("application/json"),
+            Self::Binary => None,
             Self::None => None,
         }
     }
@@ -196,6 +223,8 @@ pub struct KvRow {
     pub file_name: Option<String>,
     /// MIME type for the file part; auto-detected from extension when not set.
     pub file_content_type: Option<String>,
+    /// Marks variable rows whose values are masked in UI (secrets).
+    pub is_secret: bool,
 }
 
 impl KvRow {
@@ -207,6 +236,7 @@ impl KvRow {
             file_path: None,
             file_name: None,
             file_content_type: None,
+            is_secret: false,
         }
     }
 
@@ -227,6 +257,9 @@ pub struct ResponseView {
     pub bytes_received: u64,
     /// Set when the body exceeded the in-memory threshold and was streamed to a temp file.
     pub body_file: Option<PathBuf>,
+    /// Raw body bytes for binary/image previews (full when in memory, 64 KiB preview when streamed).
+    #[serde(default)]
+    pub raw_body: Vec<u8>,
     /// Response headers as received from the server.
     pub headers: Vec<(String, String)>,
     /// Request duration in milliseconds.
@@ -342,6 +375,21 @@ impl RequestHistoryEntry {
     }
 }
 
+/// A saved response example associated with a request.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedExample {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub status: u16,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub headers: Vec<(String, String)>,
+    #[serde(default)]
+    pub body: String,
+}
+
 /// Result of a single test assertion.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TestResult {
@@ -393,15 +441,19 @@ pub enum AuthType {
     BearerToken,
     ApiKey,
     DigestAuth,
+    OAuth2,
+    AwsSigV4,
 }
 
 impl AuthType {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 7] = [
         Self::None,
         Self::BasicAuth,
         Self::BearerToken,
         Self::ApiKey,
         Self::DigestAuth,
+        Self::OAuth2,
+        Self::AwsSigV4,
     ];
 
     pub const fn label(&self) -> &'static str {
@@ -411,6 +463,8 @@ impl AuthType {
             Self::BearerToken => "Bearer Token",
             Self::ApiKey => "API Key",
             Self::DigestAuth => "Digest Auth",
+            Self::OAuth2 => "OAuth 2.0",
+            Self::AwsSigV4 => "AWS Signature v4",
         }
     }
 
@@ -421,6 +475,8 @@ impl AuthType {
             Self::BearerToken => "bearer-token",
             Self::ApiKey => "api-key",
             Self::DigestAuth => "digest-auth",
+            Self::OAuth2 => "oauth2",
+            Self::AwsSigV4 => "aws-sigv4",
         }
     }
 
@@ -430,6 +486,8 @@ impl AuthType {
             "bearer-token" => Self::BearerToken,
             "api-key" => Self::ApiKey,
             "digest-auth" => Self::DigestAuth,
+            "oauth2" => Self::OAuth2,
+            "aws-sigv4" => Self::AwsSigV4,
             _ => Self::None,
         }
     }
@@ -470,6 +528,26 @@ pub struct AuthConfig {
     pub api_key_value: TextEdit,
     /// Whether to send the API Key in a header or query parameter.
     pub api_key_location: ApiKeyLocation,
+    // AWS SigV4
+    pub aws_access_key: TextEdit,
+    pub aws_secret_key: TextEdit,
+    pub aws_session_token: TextEdit,
+    pub aws_region: TextEdit,
+    pub aws_service: TextEdit,
+    // OAuth 2.0
+    pub oauth_grant: OAuthGrant,
+    pub oauth_auth_url: TextEdit,
+    pub oauth_token_url: TextEdit,
+    pub oauth_client_id: TextEdit,
+    pub oauth_client_secret: TextEdit,
+    pub oauth_scope: TextEdit,
+    pub oauth_redirect_uri: TextEdit,
+    pub oauth_access_token: TextEdit,
+    pub oauth_refresh_token: TextEdit,
+    pub oauth_expires_at: u64,
+    pub oauth_code_verifier: String,
+    /// Transient input for pasting the authorization code before exchanging it.
+    pub oauth_authorization_code: TextEdit,
 }
 
 impl Default for AuthConfig {
@@ -482,11 +560,57 @@ impl Default for AuthConfig {
             api_key: TextEdit::new(""),
             api_key_value: TextEdit::new(""),
             api_key_location: ApiKeyLocation::Header,
+            aws_access_key: TextEdit::new(""),
+            aws_secret_key: TextEdit::new(""),
+            aws_session_token: TextEdit::new(""),
+            aws_region: TextEdit::new("us-east-1"),
+            aws_service: TextEdit::new("execute-api"),
+            oauth_grant: OAuthGrant::ClientCredentials,
+            oauth_auth_url: TextEdit::new(""),
+            oauth_token_url: TextEdit::new(""),
+            oauth_client_id: TextEdit::new(""),
+            oauth_client_secret: TextEdit::new(""),
+            oauth_scope: TextEdit::new(""),
+            oauth_redirect_uri: TextEdit::new(""),
+            oauth_access_token: TextEdit::new(""),
+            oauth_refresh_token: TextEdit::new(""),
+            oauth_expires_at: 0,
+            oauth_code_verifier: String::new(),
+            oauth_authorization_code: TextEdit::new(""),
         }
     }
 }
 
 impl AuthConfig {
+    pub fn from_spec(spec: &AuthSpec) -> Self {
+        Self {
+            auth_type: spec.auth_type,
+            username: TextEdit::new(spec.username.as_str()),
+            password: TextEdit::new(spec.password.as_str()),
+            token: TextEdit::new(spec.token.as_str()),
+            api_key: TextEdit::new(spec.api_key.as_str()),
+            api_key_value: TextEdit::new(spec.api_key_value.as_str()),
+            api_key_location: spec.api_key_location,
+            aws_access_key: TextEdit::new(spec.aws_access_key.as_str()),
+            aws_secret_key: TextEdit::new(spec.aws_secret_key.as_str()),
+            aws_session_token: TextEdit::new(spec.aws_session_token.as_str()),
+            aws_region: TextEdit::new(spec.aws_region.as_str()),
+            aws_service: TextEdit::new(spec.aws_service.as_str()),
+            oauth_grant: spec.oauth_grant,
+            oauth_auth_url: TextEdit::new(spec.oauth_auth_url.as_str()),
+            oauth_token_url: TextEdit::new(spec.oauth_token_url.as_str()),
+            oauth_client_id: TextEdit::new(spec.oauth_client_id.as_str()),
+            oauth_client_secret: TextEdit::new(spec.oauth_client_secret.as_str()),
+            oauth_scope: TextEdit::new(spec.oauth_scope.as_str()),
+            oauth_redirect_uri: TextEdit::new(spec.oauth_redirect_uri.as_str()),
+            oauth_access_token: TextEdit::new(spec.oauth_access_token.as_str()),
+            oauth_refresh_token: TextEdit::new(spec.oauth_refresh_token.as_str()),
+            oauth_expires_at: spec.oauth_expires_at,
+            oauth_code_verifier: spec.oauth_code_verifier.clone(),
+            oauth_authorization_code: TextEdit::new(""),
+        }
+    }
+
     pub fn to_spec(&self) -> AuthSpec {
         AuthSpec {
             auth_type: self.auth_type,
@@ -496,6 +620,110 @@ impl AuthConfig {
             api_key: self.api_key.text.clone(),
             api_key_value: self.api_key_value.text.clone(),
             api_key_location: self.api_key_location,
+            aws_access_key: self.aws_access_key.text.clone(),
+            aws_secret_key: self.aws_secret_key.text.clone(),
+            aws_session_token: self.aws_session_token.text.clone(),
+            aws_region: self.aws_region.text.clone(),
+            aws_service: self.aws_service.text.clone(),
+            oauth_grant: self.oauth_grant,
+            oauth_auth_url: self.oauth_auth_url.text.clone(),
+            oauth_token_url: self.oauth_token_url.text.clone(),
+            oauth_client_id: self.oauth_client_id.text.clone(),
+            oauth_client_secret: self.oauth_client_secret.text.clone(),
+            oauth_scope: self.oauth_scope.text.clone(),
+            oauth_redirect_uri: self.oauth_redirect_uri.text.clone(),
+            oauth_access_token: self.oauth_access_token.text.clone(),
+            oauth_refresh_token: self.oauth_refresh_token.text.clone(),
+            oauth_expires_at: self.oauth_expires_at,
+            oauth_code_verifier: self.oauth_code_verifier.clone(),
+        }
+    }
+}
+
+/// Editable per-request settings overrides. Empty text fields mean "inherit app setting".
+#[derive(Clone, Debug)]
+pub struct RequestSettingsDraft {
+    pub timeout: TextEdit,
+    pub max_response: TextEdit,
+    pub retries: TextEdit,
+    pub proxy_url: TextEdit,
+    pub no_proxy: TextEdit,
+    pub follow_redirects: Option<bool>,
+    pub ignore_ssl_errors: Option<bool>,
+    pub proxy_mode: Option<ProxyMode>,
+    pub follow_picker: PickerState,
+    pub ssl_picker: PickerState,
+    pub proxy_picker: PickerState,
+}
+
+impl Default for RequestSettingsDraft {
+    fn default() -> Self {
+        Self {
+            timeout: TextEdit::new(""),
+            max_response: TextEdit::new(""),
+            retries: TextEdit::new("0"),
+            proxy_url: TextEdit::new(""),
+            no_proxy: TextEdit::new(""),
+            follow_redirects: None,
+            ignore_ssl_errors: None,
+            proxy_mode: None,
+            follow_picker: PickerState::new(),
+            ssl_picker: PickerState::new(),
+            proxy_picker: PickerState::new(),
+        }
+    }
+}
+
+impl RequestSettingsDraft {
+    pub fn from_settings(settings: &RequestSettings) -> Self {
+        Self {
+            timeout: TextEdit::new(
+                settings
+                    .timeout_secs
+                    .map(|value| value.to_string())
+                    .unwrap_or_default(),
+            ),
+            max_response: TextEdit::new(
+                settings
+                    .max_response_mb
+                    .map(|value| value.to_string())
+                    .unwrap_or_default(),
+            ),
+            retries: TextEdit::new(settings.retries.to_string()),
+            proxy_url: TextEdit::new(settings.proxy_url.clone().unwrap_or_default()),
+            no_proxy: TextEdit::new(settings.no_proxy.clone().unwrap_or_default()),
+            follow_redirects: settings.follow_redirects,
+            ignore_ssl_errors: settings.ignore_ssl_errors,
+            proxy_mode: settings.proxy_mode,
+            follow_picker: PickerState::new(),
+            ssl_picker: PickerState::new(),
+            proxy_picker: PickerState::new(),
+        }
+    }
+
+    fn parse_optional_u64(text: &str) -> Option<u64> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            trimmed.parse::<u64>().ok().filter(|value| *value > 0)
+        }
+    }
+
+    pub fn to_settings(&self) -> RequestSettings {
+        let optional_text = |text: &str| {
+            let trimmed = text.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        };
+        RequestSettings {
+            timeout_secs: Self::parse_optional_u64(&self.timeout.text),
+            follow_redirects: self.follow_redirects,
+            ignore_ssl_errors: self.ignore_ssl_errors,
+            proxy_mode: self.proxy_mode,
+            proxy_url: optional_text(&self.proxy_url.text),
+            no_proxy: optional_text(&self.no_proxy.text),
+            max_response_mb: Self::parse_optional_u64(&self.max_response.text),
+            retries: self.retries.text.trim().parse::<u32>().unwrap_or(0),
         }
     }
 }
@@ -505,6 +733,7 @@ pub struct ScriptEffects {
     pub headers: Vec<(String, String)>,
     pub query: Vec<(String, String)>,
     pub logs: Vec<String>,
+    pub variable_writes: Vec<crate::state::VariableMutation>,
 }
 
 impl ScriptEffects {
@@ -516,6 +745,16 @@ impl ScriptEffects {
         }
         for (name, value) in &self.query {
             lines.push(format!("setQuery {name}={value}"));
+        }
+        for write in &self.variable_writes {
+            match &write.value {
+                Some(value) => lines.push(format!(
+                    "set {}[{}] = {value}",
+                    write.scope.label(),
+                    write.name
+                )),
+                None => lines.push(format!("unset {}[{}]", write.scope.label(), write.name)),
+            }
         }
         lines.extend(self.logs.iter().cloned());
         lines.join("\n")
@@ -781,6 +1020,67 @@ impl CookieJar {
     }
 }
 
+pub fn rows_to_bulk_headers(rows: &[HeaderRow]) -> String {
+    rows.iter()
+        .filter(|row| !row.name.text.trim().is_empty())
+        .map(|row| format!("{}: {}", row.name.text.trim(), row.value.text))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub fn rows_to_bulk_params(rows: &[HeaderRow]) -> String {
+    rows.iter()
+        .filter(|row| !row.name.text.trim().is_empty())
+        .map(|row| format!("{}={}", row.name.text.trim(), row.value.text))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub fn parse_bulk_headers(text: &str) -> Vec<HeaderRow> {
+    let mut rows: Vec<HeaderRow> = text
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                return None;
+            }
+            let (name, value) = line.split_once(':')?;
+            let name = name.trim();
+            if name.is_empty() {
+                return None;
+            }
+            Some(HeaderRow::new(name, value.trim()))
+        })
+        .collect();
+    if rows.is_empty() {
+        rows.push(HeaderRow::new("", ""));
+    }
+    rows
+}
+
+pub fn parse_bulk_params(text: &str) -> Vec<HeaderRow> {
+    let mut rows: Vec<HeaderRow> = text
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                return None;
+            }
+            if let Some((name, value)) = line.split_once('=') {
+                Some(HeaderRow::new(name.trim(), value))
+            } else if let Some((name, value)) = line.split_once(':') {
+                Some(HeaderRow::new(name.trim(), value.trim()))
+            } else {
+                Some(HeaderRow::new(line, ""))
+            }
+        })
+        .collect();
+    if rows.is_empty() {
+        rows.push(HeaderRow::new("", ""));
+    }
+    rows
+}
+
 pub(crate) fn ui_rows(pairs: Vec<KvPair>) -> Vec<HeaderRow> {
     let mut rows: Vec<HeaderRow> = pairs.into_iter().map(HeaderRow::from).collect();
     if rows.is_empty() {
@@ -796,12 +1096,33 @@ pub struct PollOutcome {
     pub history: Option<RequestHistoryEntry>,
     /// `(url, Set-Cookie value)` pairs observed while the request ran (including redirects).
     pub cookies: Vec<(String, String)>,
+    /// Variable writes produced by post-response scripts.
+    pub variable_mutations: Vec<VariableMutation>,
 }
 
 /// Upper bound on bytes read from a streamed body file for tests and variable extraction.
 pub const MAX_PROCESSING_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 impl ResponseView {
+    /// Raw response bytes for previews (hex/image), reading the streamed file when present.
+    pub fn display_bytes(&self, limit: usize) -> Vec<u8> {
+        if let Some(path) = &self.body_file
+            && let Ok(file) = std::fs::File::open(path)
+        {
+            use std::io::Read as _;
+            let mut buf = Vec::new();
+            let mut limited = file.take(limit as u64);
+            if limited.read_to_end(&mut buf).is_ok() {
+                return buf;
+            }
+        }
+        if !self.raw_body.is_empty() {
+            self.raw_body.iter().copied().take(limit).collect()
+        } else {
+            self.body.as_bytes().iter().copied().take(limit).collect()
+        }
+    }
+
     /// Body visible to test scripts and response variable extraction.
     ///
     /// Streamed responses keep only a 64 KiB preview in `body`, so read the full body from
@@ -846,13 +1167,26 @@ pub struct RequestDraft {
     pub body_type: BodyType,
     /// Request authentication configuration.
     pub auth: AuthConfig,
+    /// Inherit folder/collection auth when this request's auth type is None.
+    pub auth_inherit: bool,
     /// Picker state for the auth type selector.
     pub auth_picker: PickerState,
     /// Picker state for the API key location selector.
     pub auth_key_location_picker: PickerState,
+    /// Picker state for the OAuth2 grant selector.
+    pub oauth_grant_picker: PickerState,
+    /// Last OAuth2 action status/error message shown in the Auth panel.
+    pub auth_message: Option<String>,
     /// Picker state for the body type selector.
     pub body_picker: PickerState,
     pub body: TextEdit,
+    /// Overrides the default Content-Type for raw body types.
+    pub raw_content_type: TextEdit,
+    pub binary_file_path: Option<PathBuf>,
+    pub binary_content_type: TextEdit,
+    pub graphql_variables: TextEdit,
+    /// Per-request overrides of network settings.
+    pub request_settings: RequestSettingsDraft,
     /// Human-readable request description.
     pub description: TextEdit,
     /// Request tags for organization and filtering.
@@ -864,6 +1198,8 @@ pub struct RequestDraft {
     pub tests_enabled: bool,
     /// Test script source (rune-psychoscript with `pm.assert(condition, name)` API).
     pub tests: TextEdit,
+    /// Saved response examples associated with this request.
+    pub saved_examples: Vec<SavedExample>,
     /// Rules to extract variables from the response for use in subsequent requests.
     pub response_variables: Vec<ResponseVariable>,
     /// Picker state for each response variable's source selector (parallel to response_variables).
@@ -871,6 +1207,8 @@ pub struct RequestDraft {
     /// Variables extracted from previous responses, keyed by name.
     pub extracted_variables: Vec<(String, String)>,
     pub response: Option<ResponseView>,
+    /// Previous response kept for the Compare tab.
+    pub previous_response: Option<ResponseView>,
     pub response_body: TextEdit,
     pub error: Option<String>,
     pub in_flight: bool,
@@ -878,6 +1216,12 @@ pub struct RequestDraft {
     pub cancel: CancellationToken,
     /// Request snapshot captured when the in-flight request was sent, used for history entries.
     pub pending_request: Option<HistoryRequest>,
+    /// Variable scopes captured after pre-request scripts, reused by post-response scripts.
+    pub pending_scopes: Option<VariableScopes>,
+    /// Inherited (collection/folder) post-response scripts for the in-flight request.
+    pub pending_test_scripts: Vec<(String, String)>,
+    /// Request metadata exposed to post-response scripts.
+    pub pending_script_request: ScriptRequestInfo,
 }
 
 impl RequestDraft {
@@ -897,10 +1241,18 @@ impl RequestDraft {
             params: vec![HeaderRow::new("", "")],
             body_type: BodyType::None,
             auth: AuthConfig::default(),
+            auth_inherit: true,
             auth_picker: PickerState::new(),
             auth_key_location_picker: PickerState::new(),
+            oauth_grant_picker: PickerState::new(),
+            auth_message: None,
             body_picker: PickerState::new(),
             body: TextEdit::new(""),
+            raw_content_type: TextEdit::new(""),
+            binary_file_path: None,
+            binary_content_type: TextEdit::new(""),
+            graphql_variables: TextEdit::new("{}"),
+            request_settings: RequestSettingsDraft::default(),
             description: TextEdit::new(""),
             tags: Vec::new(),
             script_enabled: false,
@@ -908,16 +1260,21 @@ impl RequestDraft {
             script_output: TextEdit::new(""),
             tests_enabled: false,
             tests: TextEdit::new(DEFAULT_TESTS),
+            saved_examples: Vec::new(),
             response_variables: Vec::new(),
             variable_pickers: Vec::new(),
             extracted_variables: Vec::new(),
             response: None,
+            previous_response: None,
             response_body: TextEdit::new(""),
             error: None,
             in_flight: false,
             latest,
             cancel: CancellationToken::new(),
             pending_request: None,
+            pending_scopes: None,
+            pending_test_scripts: Vec::new(),
+            pending_script_request: ScriptRequestInfo::default(),
         }
     }
 
@@ -933,6 +1290,10 @@ impl RequestDraft {
             params: self.params.iter().map(KvRow::to_pair).collect(),
             body_type: self.body_type,
             body: self.body.text.clone(),
+            raw_content_type: self.raw_content_type.text.clone(),
+            binary_file_path: self.binary_file_path.clone(),
+            binary_content_type: self.binary_content_type.text.clone(),
+            graphql_variables: self.graphql_variables.text.clone(),
             description: self.description.text.clone(),
             tags: self
                 .tags
@@ -941,10 +1302,13 @@ impl RequestDraft {
                 .filter(|tag| !tag.is_empty())
                 .collect(),
             auth: self.auth.to_spec(),
+            auth_inherit: self.auth_inherit,
+            request_settings: self.request_settings.to_settings(),
             script_enabled: self.script_enabled,
             script: self.script.text.clone(),
             tests_enabled: self.tests_enabled,
             tests: self.tests.text.clone(),
+            examples: self.saved_examples.clone(),
             response_variables: self
                 .response_variables
                 .iter()
@@ -968,21 +1332,21 @@ impl RequestDraft {
         self.params = ui_rows(spec.params);
         self.body_type = spec.body_type;
         self.body = TextEdit::new(spec.body);
+        self.raw_content_type = TextEdit::new(spec.raw_content_type);
+        self.binary_file_path = spec.binary_file_path;
+        self.binary_content_type = TextEdit::new(spec.binary_content_type);
+        self.graphql_variables = TextEdit::new(spec.graphql_variables);
         self.description = TextEdit::new(spec.description);
         self.tags = spec.tags.into_iter().map(TextEdit::new).collect();
-        self.auth = AuthConfig {
-            auth_type: spec.auth.auth_type,
-            username: TextEdit::new(spec.auth.username),
-            password: TextEdit::new(spec.auth.password),
-            token: TextEdit::new(spec.auth.token),
-            api_key: TextEdit::new(spec.auth.api_key),
-            api_key_value: TextEdit::new(spec.auth.api_key_value),
-            api_key_location: spec.auth.api_key_location,
-        };
+        self.auth = AuthConfig::from_spec(&spec.auth);
+        self.auth_inherit = spec.auth_inherit;
+        self.auth_message = None;
+        self.request_settings = RequestSettingsDraft::from_settings(&spec.request_settings);
         self.script_enabled = spec.script_enabled;
         self.script = TextEdit::new(spec.script);
         self.tests_enabled = spec.tests_enabled;
         self.tests = TextEdit::new(spec.tests);
+        self.saved_examples = spec.examples;
         self.response_variables = spec
             .response_variables
             .into_iter()
@@ -996,6 +1360,9 @@ impl RequestDraft {
         self.error = None;
         self.in_flight = false;
         self.pending_request = None;
+        self.pending_scopes = None;
+        self.pending_test_scripts.clear();
+        self.pending_script_request = ScriptRequestInfo::default();
         self.cancel.cancel();
         self.cancel = CancellationToken::new();
         self.latest = match waker {
@@ -1004,16 +1371,35 @@ impl RequestDraft {
         };
     }
 
-    /// Clears the displayed response and removes any streamed temporary body file.
-    pub(crate) fn clear_response(&mut self) {
-        if let Some(path) = self
-            .response
+    fn remove_response_file(response: &Option<ResponseView>) {
+        if let Some(path) = response
             .as_ref()
             .and_then(|response| response.body_file.as_ref())
         {
             std::fs::remove_file(path).ok();
         }
+    }
+
+    /// Removes the current response while keeping the previous one for comparison.
+    pub(crate) fn clear_current_response(&mut self) {
+        Self::remove_response_file(&self.response);
         self.response = None;
+        self.response_body = TextEdit::new("");
+    }
+
+    /// Clears displayed responses (current and previous) and removes streamed temporary files.
+    pub(crate) fn clear_response(&mut self) {
+        Self::remove_response_file(&self.response);
+        Self::remove_response_file(&self.previous_response);
+        self.response = None;
+        self.previous_response = None;
+        self.response_body = TextEdit::new("");
+    }
+
+    /// Moves the current response into the previous slot before sending a new request.
+    fn archive_current_response(&mut self) {
+        Self::remove_response_file(&self.previous_response);
+        self.previous_response = self.response.take();
         self.response_body = TextEdit::new("");
     }
 
@@ -1104,28 +1490,54 @@ impl RequestDraft {
         }
     }
 
-    /// Start a request: run the optional pre-request script, apply environment variables, and
-    /// dispatch from a `Latest` closure so the UI thread never blocks on network I/O.
+    /// Starts a request using inherited scripts/auth, layered variable scopes and per-request
+    /// network settings. Returns persistent variable mutations so the session can apply them.
     pub fn send(
         &mut self,
-        env_vars: &[(String, String)],
+        mut scopes: VariableScopes,
+        inheritance: &RequestInheritance,
         cookie_jar: Option<CookieJar>,
         settings: AppSettings,
         tx: &mut Tx,
-    ) {
-        // Cancel any in-flight request before starting a new one.
+    ) -> Vec<VariableMutation> {
         self.cancel.cancel();
         self.cancel = CancellationToken::new();
         let cancel = self.cancel.clone();
 
-        // Combine environment variables with variables extracted from previous responses so
-        // that {{token}} etc. from a prior request can be reused in this one.
-        let mut all_vars: Vec<(String, String)> = env_vars.to_vec();
-        all_vars.extend(self.extracted_variables.iter().cloned());
+        let mut spec = self.to_spec();
+        let settings = spec.request_settings.apply(&settings);
+        let retries = spec.request_settings.retries;
 
-        let spec = self.to_spec();
+        let mut inherited_auth = inheritance.auth.clone();
+        if spec.auth.auth_type == AuthType::OAuth2 {
+            if let Err(err) = crate::state::auth::ensure_oauth_token(&mut spec.auth, &settings) {
+                self.error = Some(err);
+                self.clear_current_response();
+                self.in_flight = false;
+                tx.instant();
+                return Vec::new();
+            }
+            self.auth.oauth_access_token = TextEdit::new(spec.auth.oauth_access_token.as_str());
+            self.auth.oauth_refresh_token = TextEdit::new(spec.auth.oauth_refresh_token.as_str());
+            self.auth.oauth_expires_at = spec.auth.oauth_expires_at;
+        } else if spec.auth_inherit
+            && spec.auth.auth_type == AuthType::None
+            && let Some(auth) = inherited_auth.as_mut()
+            && auth.auth_type == AuthType::OAuth2
+            && let Err(err) = crate::state::auth::ensure_oauth_token(auth, &settings)
+        {
+            self.error = Some(err);
+            self.clear_current_response();
+            self.in_flight = false;
+            tx.instant();
+            return Vec::new();
+        }
+
         let history_snapshot = history_request_from_spec(&spec);
-        let (compiled, effects) = match spec.compile_with_effects(&all_vars, None) {
+        let auth_ref = inherited_auth.as_ref();
+        let compiled_result =
+            spec.compile_with_context(&mut scopes, &inheritance.pre_scripts, auth_ref, None);
+        let (compiled, effects, mutations) = match compiled_result {
             Ok(result) => result,
             Err(err) => {
                 let message = err.message().to_owned();
@@ -1135,7 +1547,7 @@ impl RequestDraft {
                     }
                     crate::state::spec::CompileError::Request(_) => TextEdit::new(""),
                 };
-                self.clear_response();
+                self.clear_current_response();
                 self.error = Some(match err {
                     crate::state::spec::CompileError::Script(_) => {
                         format!("Pre-request script failed: {message}")
@@ -1144,7 +1556,7 @@ impl RequestDraft {
                 });
                 self.in_flight = false;
                 tx.instant();
-                return;
+                return Vec::new();
             }
         };
         self.script_output = TextEdit::new(
@@ -1153,68 +1565,93 @@ impl RequestDraft {
                 .map(crate::state::ScriptEffects::summary)
                 .unwrap_or_default(),
         );
+        for mutation in &mutations {
+            if mutation.scope == VariableScope::Local {
+                if let Some(value) = &mutation.value {
+                    set_pair(&mut self.extracted_variables, &mutation.name, value.clone());
+                } else {
+                    self.extracted_variables
+                        .retain(|(name, _)| name != &mutation.name);
+                }
+            }
+        }
 
-        // Capture auth details before moving into the `Latest` closure (Digest needs them on a
-        // possible 401 retry, but `apply_to` intentionally adds no header for the initial request).
-        let auth_type = self.auth.auth_type;
+        let effective_auth = spec.effective_auth(auth_ref);
+        let auth_type = effective_auth.auth_type;
         let username =
-            crate::state::http::substitute_variables(&self.auth.username.text, &all_vars);
+            crate::state::http::substitute_variables(&effective_auth.username, &scopes.merged());
         let password =
-            crate::state::http::substitute_variables(&self.auth.password.text, &all_vars);
+            crate::state::http::substitute_variables(&effective_auth.password, &scopes.merged());
 
         self.in_flight = true;
         self.error = None;
+        self.archive_current_response();
         self.pending_request = Some(history_snapshot);
-        self.clear_response();
+        self.pending_scopes = Some(scopes);
+        self.pending_test_scripts = inheritance.test_scripts.clone();
+        self.pending_script_request = ScriptRequestInfo {
+            method: spec.method.label().to_owned(),
+            url: compiled.url.clone(),
+            headers: compiled.headers.clone(),
+            body: String::from_utf8_lossy(&compiled.body).into_owned(),
+        };
 
         self.latest.request((), move |()| {
-            let mut result = execute_http(
-                compiled.clone(),
-                settings.clone(),
-                cancel.clone(),
-                cookie_jar.clone(),
-            );
-            // HTTP Digest (RFC 7616): the initial request carries no Authorization header. If the
-            // server challenges with 401 + WWW-Authenticate: Digest, compute the response and
-            // resend exactly once with the Authorization header.
-            let retry_plan = match &result {
-                Ok(outcome)
-                    if outcome.response.status == 401
-                        && auth_type == AuthType::DigestAuth
-                        && !username.is_empty()
-                        && !password.is_empty() =>
-                {
-                    build_digest_retry(&compiled, outcome, &username, &password).map(|retry| {
-                        (
-                            retry,
-                            outcome.set_cookies.clone(),
-                            outcome.response.body_file.clone(),
-                        )
-                    })
+            let attempts = retries.saturating_add(1);
+            let mut result: Result<HttpOutcome, String> = Err("Request failed".to_owned());
+            for attempt in 0..attempts {
+                result = execute_http(
+                    compiled.clone(),
+                    settings.clone(),
+                    cancel.clone(),
+                    cookie_jar.clone(),
+                );
+                let retry_plan = match &result {
+                    Ok(outcome)
+                        if outcome.response.status == 401
+                            && auth_type == AuthType::DigestAuth
+                            && !username.is_empty()
+                            && !password.is_empty() =>
+                    {
+                        build_digest_retry(&compiled, outcome, &username, &password).map(|retry| {
+                            (
+                                retry,
+                                outcome.set_cookies.clone(),
+                                outcome.response.body_file.clone(),
+                            )
+                        })
+                    }
+                    _ => None,
+                };
+                if let Some((retry, first_cookies, first_file)) = retry_plan {
+                    if let Some(path) = first_file {
+                        std::fs::remove_file(path).ok();
+                    }
+                    let retry_jar = cookie_jar.clone().map(|mut jar| {
+                        crate::state::http::apply_set_cookies(&mut jar, &first_cookies);
+                        jar
+                    });
+                    result = execute_http(retry, settings.clone(), cancel.clone(), retry_jar).map(
+                        |mut outcome| {
+                            let mut cookies = first_cookies;
+                            cookies.extend(outcome.set_cookies);
+                            outcome.set_cookies = cookies;
+                            outcome
+                        },
+                    );
                 }
-                _ => None,
-            };
-            if let Some((retry, first_cookies, first_file)) = retry_plan {
-                if let Some(path) = first_file {
-                    std::fs::remove_file(path).ok();
+                if result.is_ok() || cancel.is_cancelled() || attempt + 1 >= attempts {
+                    break;
                 }
-                let retry_jar = cookie_jar.clone().map(|mut jar| {
-                    crate::state::http::apply_set_cookies(&mut jar, &first_cookies);
-                    jar
-                });
-                result = execute_http(retry, settings, cancel, retry_jar).map(|mut outcome| {
-                    let mut cookies = first_cookies;
-                    cookies.extend(outcome.set_cookies);
-                    outcome.set_cookies = cookies;
-                    outcome
-                });
+                std::thread::sleep(std::time::Duration::from_millis(100));
             }
             result
         });
         tx.instant();
+        mutations
     }
 
-    /// Land a completed request, returning the history entry and cookies for session handling.
+    /// Land a completed request, returning the history entry, cookies and variable writes.
     pub fn poll_latest(&mut self, next_history_id: u64, tx: &mut Tx) -> PollOutcome {
         let Some(result) = self.latest.take() else {
             return PollOutcome::default();
@@ -1228,33 +1665,70 @@ impl RequestDraft {
         match result {
             Ok(outcome) => {
                 let HttpOutcome {
-                    response,
+                    mut response,
                     set_cookies,
                     ..
                 } = outcome;
-                if let Some(old) = &self.response
-                    && let Some(path) = &old.body_file
-                    && old.body_file != response.body_file
-                {
-                    std::fs::remove_file(path).ok();
-                }
-                self.response_body = TextEdit::new(response.body.clone());
-                self.response = Some(response.clone());
                 self.error = None;
 
-                // Run post-response tests if enabled.
+                // Run post-response tests: inherited folder/collection scripts, then the request.
+                let mut test_scripts = std::mem::take(&mut self.pending_test_scripts);
                 if self.tests_enabled && !self.tests.text.trim().is_empty() {
-                    let test_results = run_post_response_script(
-                        &self.tests.text,
-                        response.status,
-                        &response.reason,
-                        &response.body_for_processing(),
-                        &response.headers,
+                    test_scripts.push(("Request tests".to_owned(), self.tests.text.clone()));
+                }
+                let mut scopes = self.pending_scopes.take().unwrap_or_default();
+                let request_info = self.pending_script_request.clone();
+                let response_info = ScriptResponseInfo {
+                    status: response.status,
+                    reason: response.reason.clone(),
+                    body: response.body_for_processing(),
+                    headers: response.headers.clone(),
+                    duration_ms: response.duration_ms,
+                };
+                let mut test_results = Vec::new();
+                let mut post_mutations = Vec::new();
+                let mut logs = Vec::new();
+                for (label, source) in test_scripts {
+                    let (results, updated, writes, script_logs) = run_post_response_script_with(
+                        &source,
+                        &scopes,
+                        &request_info,
+                        &response_info,
                     );
-                    if let Some(resp) = self.response.as_mut() {
-                        resp.test_results = test_results;
+                    scopes = updated;
+                    for mut result in results {
+                        if result.name == "test script error"
+                            || result.name == "test script run error"
+                        {
+                            result.name = format!("{label}: {}", result.name);
+                        }
+                        test_results.push(result);
+                    }
+                    post_mutations.extend(writes);
+                    logs.extend(script_logs);
+                }
+                if !logs.is_empty() {
+                    let mut summary = self.script_output.text.clone();
+                    if !summary.is_empty() {
+                        summary.push('\n');
+                    }
+                    summary.push_str(&logs.join("\n"));
+                    self.script_output = TextEdit::new(summary);
+                }
+                for mutation in &post_mutations {
+                    if mutation.scope == VariableScope::Local {
+                        if let Some(value) = &mutation.value {
+                            set_pair(&mut self.extracted_variables, &mutation.name, value.clone());
+                        } else {
+                            self.extracted_variables
+                                .retain(|(name, _)| name != &mutation.name);
+                        }
                     }
                 }
+                response.test_results = test_results;
+
+                self.response_body = TextEdit::new(response.body.clone());
+                self.response = Some(response.clone());
 
                 // Extract response variables for subsequent requests (e.g. auth tokens).
                 for var in &self.response_variables {
@@ -1281,10 +1755,13 @@ impl RequestDraft {
                     changed: true,
                     history: Some(entry),
                     cookies: set_cookies,
+                    variable_mutations: post_mutations,
                 }
             }
             Err(message) => {
-                self.clear_response();
+                self.pending_scopes = None;
+                self.pending_test_scripts.clear();
+                self.clear_current_response();
                 self.error = Some(message.clone());
                 let mut entry = RequestHistoryEntry::new(
                     next_history_id,
@@ -1301,6 +1778,7 @@ impl RequestDraft {
                     changed: true,
                     history: Some(entry),
                     cookies: Vec::new(),
+                    variable_mutations: Vec::new(),
                 }
             }
         }
@@ -1403,6 +1881,7 @@ pub(crate) fn build_digest_authorization(
     let mut nonce = String::new();
     let mut qop = String::new();
     let mut opaque = String::new();
+    let mut algorithm = "MD5".to_owned();
     for part in split_challenge_params(rest) {
         let part = part.trim();
         if let Some((key, value)) = part.split_once('=') {
@@ -1420,6 +1899,7 @@ pub(crate) fn build_digest_authorization(
                         .to_owned();
                 }
                 "opaque" => opaque = value.to_owned(),
+                "algorithm" => algorithm = value.to_ascii_uppercase(),
                 _ => {}
             }
         }
@@ -1427,6 +1907,14 @@ pub(crate) fn build_digest_authorization(
     if nonce.is_empty() {
         return None;
     }
+    let use_sha256 = algorithm.contains("SHA-256");
+    let hash = |input: String| -> String {
+        if use_sha256 {
+            crate::state::auth::sha256_hex(input.as_bytes())
+        } else {
+            md5_hex(input)
+        }
+    };
 
     let uri: Uri = url.parse().ok()?;
     let digest_uri = uri
@@ -1434,8 +1922,8 @@ pub(crate) fn build_digest_authorization(
         .map(|p| p.as_str().to_owned())
         .unwrap_or_else(|| uri.path().to_owned());
 
-    let ha1 = md5_hex(format!("{username}:{realm}:{password}"));
-    let ha2 = md5_hex(format!("{}:{}", method.as_str(), digest_uri));
+    let ha1 = hash(format!("{username}:{realm}:{password}"));
+    let ha2 = hash(format!("{}:{}", method.as_str(), digest_uri));
 
     let mut parts: Vec<String> = vec![
         format!("username=\"{}\"", escape_quotes(username)),
@@ -1443,6 +1931,9 @@ pub(crate) fn build_digest_authorization(
         format!("nonce=\"{}\"", escape_quotes(&nonce)),
         format!("uri=\"{}\"", escape_quotes(&digest_uri)),
     ];
+    if use_sha256 {
+        parts.push("algorithm=SHA-256".to_owned());
+    }
 
     let response_hash = if !qop.is_empty() {
         let nc = "00000001";
@@ -1456,10 +1947,10 @@ pub(crate) fn build_digest_authorization(
         parts.push(format!("qop=\"{qop}\""));
         parts.push(format!("nc={nc}"));
         parts.push(format!("cnonce=\"{cnonce}\""));
-        md5_hex(format!("{ha1}:{nonce}:{nc}:{cnonce}:{qop}:{ha2}"))
+        hash(format!("{ha1}:{nonce}:{nc}:{cnonce}:{qop}:{ha2}"))
     } else {
-        // RFC 2617 §3.2.2.1: without qop, response = MD5(HA1:nonce:HA2).
-        md5_hex(format!("{ha1}:{nonce}:{ha2}"))
+        // RFC 2617 §3.2.2.1: without qop, response = H(HA1:nonce:HA2).
+        hash(format!("{ha1}:{nonce}:{ha2}"))
     };
 
     parts.push(format!("response=\"{response_hash}\""));
@@ -1554,6 +2045,7 @@ mod tests {
             status: 200,
             reason: "OK".to_owned(),
             body: "xxxx".to_owned(),
+            raw_body: Vec::new(),
             bytes_received: full.len() as u64,
             body_file: Some(path.clone()),
             headers: vec![],
@@ -1576,6 +2068,7 @@ mod tests {
             status: 200,
             reason: "OK".to_owned(),
             body: String::new(),
+            raw_body: Vec::new(),
             bytes_received: 0,
             body_file: None,
             headers: vec![("x-auth-token".to_owned(), "abc123".to_owned())],
@@ -1600,6 +2093,7 @@ mod tests {
             status: 200,
             reason: "OK".to_owned(),
             body: "token=abc123xyz".to_owned(),
+            raw_body: Vec::new(),
             bytes_received: 15,
             body_file: None,
             headers: vec![],
@@ -1624,6 +2118,7 @@ mod tests {
             status: 200,
             reason: "OK".to_owned(),
             body: r#"{"access_token":"abc123","user":{"id":42,"name":"john"},"items":[{"sku":"A-1"},{"sku":"B-2"}]}"#.to_owned(),
+            raw_body: Vec::new(),
             bytes_received: 87,
             body_file: None,
             headers: vec![],
@@ -1709,6 +2204,7 @@ mod tests {
             status: 200,
             reason: "OK".to_owned(),
             body: "{}".to_owned(),
+            raw_body: Vec::new(),
             bytes_received: 2,
             body_file: None,
             headers: vec![],

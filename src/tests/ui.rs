@@ -67,6 +67,7 @@ fn long_response_body_scrolls_inside_its_panel() {
             status: 200,
             reason: "OK".to_owned(),
             body: long.clone(),
+            raw_body: Vec::new(),
             bytes_received: long.len() as u64,
             body_file: None,
             headers: vec![],
@@ -204,6 +205,7 @@ fn response_tabs_render_status_body_headers_and_test_results() {
             status: 200,
             reason: "OK".to_owned(),
             body: body.to_owned(),
+            raw_body: Vec::new(),
             bytes_received: body.len() as u64,
             body_file: None,
             headers: vec![
@@ -307,6 +309,7 @@ fn first_response_tab_label_and_body_follow_the_response_format() {
             status: 200,
             reason: "OK".to_owned(),
             body: body.to_owned(),
+            raw_body: Vec::new(),
             bytes_received: body.len() as u64,
             body_file: None,
             headers: vec![("content-type".to_owned(), "application/xml".to_owned())],
@@ -435,6 +438,7 @@ fn response_headers_panel_fills_height_and_scrolls() {
             status: 200,
             reason: "OK".to_owned(),
             body: "{}".to_owned(),
+            raw_body: Vec::new(),
             bytes_received: 2,
             body_file: None,
             headers: headers.clone(),
@@ -493,6 +497,7 @@ fn response_headers_wrap_long_names_and_values() {
             status: 200,
             reason: "OK".to_owned(),
             body: "{}".to_owned(),
+            raw_body: Vec::new(),
             bytes_received: 2,
             body_file: None,
             headers: vec![(long_name.to_owned(), long_value.clone())],
@@ -530,6 +535,7 @@ fn response_headers_empty_state_is_shown() {
             status: 200,
             reason: "OK".to_owned(),
             body: "{}".to_owned(),
+            raw_body: Vec::new(),
             bytes_received: 2,
             body_file: None,
             headers: vec![],
@@ -607,6 +613,7 @@ fn auth_variants_stay_inside_auth_panel() {
             AuthType::ApiKey => "auth-api-key",
             AuthType::None => "auth-none",
             AuthType::DigestAuth => "auth-basic",
+            AuthType::OAuth2 | AuthType::AwsSigV4 => "auth-basic",
         };
         let body = elements
             .iter()
@@ -774,6 +781,7 @@ fn response_status_bar_has_a_status_badge_and_metrics() {
             status: 200,
             reason: "OK".to_owned(),
             body: body.to_owned(),
+            raw_body: Vec::new(),
             bytes_received: body.len() as u64,
             body_file: None,
             headers: vec![("content-type".to_owned(), "application/json".to_owned())],
@@ -1243,4 +1251,233 @@ fn editor_tab_add_row_buttons_share_the_top_right_position() {
         rt.frame(0.0);
         assert_eq!(count(&rt.state), before + 1, "{add_key} appends a row");
     }
+}
+
+#[test]
+fn new_request_tabs_expose_settings_bulk_edit_auth_and_body_controls() {
+    let mut rt = runtime();
+    rt.click("tab-settings");
+    rt.frame(0.0);
+    assert!(rt.find("request-settings-scroll").is_some());
+    assert!(rt.find("request-setting-timeout").is_some());
+    assert!(rt.find("request-setting-follow").is_some());
+
+    rt.click("tab-headers");
+    rt.frame(0.0);
+    assert!(rt.find("bulk-edit-headers").is_some());
+    rt.click("bulk-edit-headers");
+    rt.frame(0.0);
+    assert!(rt.find("bulk-edit-text").is_some());
+    rt.update(|s, _| {
+        if let Some(Dialog::BulkEdit { text, .. }) = &mut s.dialog {
+            **text = TextEdit::new("X-A: 1\nX-B: 2");
+        }
+    });
+    rt.click("dialog-save");
+    rt.frame(0.0);
+    let draft = rt.state.active_draft().unwrap();
+    assert!(
+        draft
+            .headers
+            .iter()
+            .any(|row| row.name.text == "X-A" && row.value.text == "1")
+    );
+    assert!(
+        draft
+            .headers
+            .iter()
+            .any(|row| row.name.text == "X-B" && row.value.text == "2")
+    );
+
+    rt.click("tab-body");
+    rt.frame(0.0);
+    rt.update(|s, _| {
+        let draft = s.active_draft_mut().unwrap();
+        draft.body_type = BodyType::Graphql;
+        draft.body = TextEdit::new("query Ping { ping }");
+    });
+    rt.frame(0.0);
+    assert!(rt.find("graphql-variables").is_some());
+    rt.update(|s, _| {
+        s.active_draft_mut().unwrap().body_type = BodyType::Binary;
+    });
+    rt.frame(0.0);
+    assert!(rt.find("binary-choose-file").is_some());
+    assert!(rt.find("binary-content-type").is_some());
+    rt.update(|s, _| {
+        s.active_draft_mut().unwrap().body_type = BodyType::RawText;
+    });
+    rt.frame(0.0);
+    assert!(rt.find("raw-content-type").is_some());
+
+    rt.click("tab-auth");
+    rt.frame(0.0);
+    assert!(rt.find("auth-inherit-row").is_some());
+    rt.update(|s, _| {
+        s.active_draft_mut().unwrap().auth.auth_type = AuthType::OAuth2;
+    });
+    rt.frame(0.0);
+    assert!(rt.find("auth-oauth-scroll").is_some());
+    assert!(rt.find("oauth-client-id").is_some());
+    assert!(rt.find("oauth-get-token").is_some());
+    rt.update(|s, _| {
+        s.active_draft_mut().unwrap().auth.auth_type = AuthType::AwsSigV4;
+    });
+    rt.frame(0.0);
+    assert!(rt.find("auth-aws-access-key").is_some());
+    assert!(rt.find("auth-aws-service").is_some());
+    rt.update(|s, _| {
+        let draft = s.active_draft_mut().unwrap();
+        draft.auth.auth_type = AuthType::BearerToken;
+        draft.auth.token = TextEdit::new(format!(
+            "{}.{}.signature",
+            crate::state::auth::base64_url_encode(br#"{"alg":"HS256"}"#),
+            crate::state::auth::base64_url_encode(br#"{"sub":"alice"}"#)
+        ));
+    });
+    rt.frame(0.0);
+    assert!(rt.find("auth-jwt-summary").is_some());
+}
+
+#[test]
+fn collection_folder_globals_and_runner_setup_dialogs_open() {
+    let mut rt = runtime();
+    assert!(rt.find("collection-settings").is_some());
+    rt.click("collection-settings");
+    rt.frame(0.0);
+    assert!(rt.find("collection-settings-dialog").is_some());
+    assert!(rt.find("settings-pre-script").is_some());
+    rt.click("dialog-cancel");
+    rt.frame(0.0);
+
+    rt.click("sidebar-tab-sidebar-tab-environment");
+    rt.frame(0.0);
+    assert!(rt.find("edit-globals").is_some());
+    assert!(rt.find("import-environment").is_some());
+    assert!(rt.find("export-environment").is_some());
+    assert!(rt.find("export-globals").is_some());
+    rt.click("edit-globals");
+    rt.frame(0.0);
+    assert!(rt.find("variables-dialog").is_some());
+    assert!(rt.find("variables-add-var").is_some());
+    rt.click("dialog-cancel");
+    rt.frame(0.0);
+
+    let folder_id = rt.state.active_workspace().tree[0].id();
+    rt.update(|s, tx| {
+        let entries = crate::ui::context_menu::entries_for(true);
+        s.open_context_menu(folder_id, 120.0, 220.0, &entries);
+        tx.instant();
+    });
+    rt.frame(0.0);
+    assert!(rt.find("tree-context-item-10").is_some());
+    rt.click("tree-context-item-10");
+    rt.frame(0.0);
+    assert!(rt.find("folder-settings-dialog").is_some());
+    rt.click("dialog-cancel");
+    rt.frame(0.0);
+
+    rt.update(|s, tx| {
+        let entries = crate::ui::context_menu::entries_for(true);
+        s.open_context_menu(folder_id, 120.0, 220.0, &entries);
+        tx.instant();
+    });
+    rt.frame(0.0);
+    rt.click("tree-context-item-9");
+    rt.frame(0.0);
+    assert!(rt.find("runner-setup-dialog").is_some());
+    assert!(rt.find("runner-setup-iterations").is_some());
+    assert!(rt.find("runner-setup-data-file").is_some());
+}
+
+#[test]
+fn response_viewer_supports_search_compare_and_image_preview() {
+    let mut rt = runtime();
+    let png = {
+        let image = image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 0, 0, 255]));
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image)
+            .write_to(&mut cursor, image::ImageFormat::Png)
+            .unwrap();
+        cursor.into_inner()
+    };
+    rt.update(|s, _| {
+        let draft = s.active_draft_mut().unwrap();
+        let body = "hello alpha\nbeta alpha";
+        draft.response = Some(ResponseView {
+            status: 200,
+            reason: "OK".into(),
+            body: body.into(),
+            raw_body: body.as_bytes().to_vec(),
+            bytes_received: body.len() as u64,
+            body_file: None,
+            headers: vec![("content-type".into(), "text/plain".into())],
+            duration_ms: 1,
+            test_results: vec![],
+            final_url: None,
+        });
+        draft.response_body = TextEdit::new(body);
+        draft.previous_response = Some(ResponseView {
+            status: 200,
+            reason: "OK".into(),
+            body: "hello alpha\nold".into(),
+            raw_body: b"hello alpha\nold".to_vec(),
+            bytes_received: 17,
+            body_file: None,
+            headers: vec![("content-type".into(), "text/plain".into())],
+            duration_ms: 1,
+            test_results: vec![],
+            final_url: None,
+        });
+        s.response_search = TextEdit::new("alpha");
+        s.response_body_view = ResponseTab::Formatted;
+    });
+    rt.frame(0.0);
+    assert!(rt.find("response-search").is_some());
+    assert!(rt.find("response-search-count").is_some());
+
+    rt.update(|s, _| s.response_search = TextEdit::new(""));
+    rt.frame(0.0);
+    rt.click("save-example");
+    rt.frame(0.0);
+    assert_eq!(rt.state.active_draft().unwrap().saved_examples.len(), 1);
+    rt.click("response-tab-examples");
+    rt.frame(0.0);
+    assert!(rt.find("example-row-0").is_some());
+    rt.click("response-tab-compare");
+    rt.frame(0.0);
+    assert!(rt.find("response-compare").is_some());
+
+    rt.update(|s, _| {
+        let draft = s.active_draft_mut().unwrap();
+        draft.response = Some(ResponseView {
+            status: 200,
+            reason: "OK".into(),
+            body: String::new(),
+            raw_body: png.clone(),
+            bytes_received: png.len() as u64,
+            body_file: None,
+            headers: vec![("content-type".into(), "image/png".into())],
+            duration_ms: 1,
+            test_results: vec![],
+            final_url: None,
+        });
+        s.response_body_view = ResponseTab::Formatted;
+    });
+    rt.frame(0.0);
+    assert!(rt.find("response-image").is_some());
+}
+
+#[test]
+fn variable_status_strip_reports_resolved_and_unresolved_variables() {
+    let mut rt = runtime();
+    rt.update(|s, _| {
+        let draft = s.active_draft_mut().unwrap();
+        draft.url = TextEdit::new("{{base_url}}/items/{{missing_var}}");
+    });
+    rt.frame(0.0);
+    assert!(rt.find("variable-status-row").is_some());
+    assert!(rt.find("variable-chip-base_url").is_some());
+    assert!(rt.find("variable-chip-missing_var").is_some());
+    assert!(rt.find("unresolved-variables").is_some());
 }

@@ -15,7 +15,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::state::{
     AppSettings, CompiledRequest, Cookie, CookieJar, MAX_PREVIEW_BYTES, ResponseView,
-    SCRIPT_MEMORY_LIMIT, SCRIPT_TIME_LIMIT, ScriptEffects,
+    SCRIPT_MEMORY_LIMIT, SCRIPT_TIME_LIMIT, ScriptEffects, VariableMutation, VariableScope,
+    VariableScopes,
 };
 
 static RESPONSE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -363,6 +364,7 @@ pub(crate) fn execute_http(
                 status,
                 reason,
                 body: String::from_utf8_lossy(body_bytes).into_owned(),
+                raw_body: body_bytes.to_vec(),
                 bytes_received: total,
                 body_file,
                 headers: response_headers,
@@ -399,119 +401,941 @@ fn temp_response_path() -> PathBuf {
     dir.join(format!("response-{}-{seq}.bin", std::process::id()))
 }
 
-/// Runs the user's pre-request script synchronously in a fresh sandboxed PsychoScript VM.
-pub(crate) fn run_pre_request_script(
-    source: &str,
-    env_vars: &[(String, String)],
-) -> Result<ScriptEffects, String> {
-    let headers = Rc::new(RefCell::new(Vec::<(String, String)>::new()));
-    let query = Rc::new(RefCell::new(Vec::<(String, String)>::new()));
-    let logs = Rc::new(RefCell::new(Vec::<String>::new()));
+/// Request metadata exposed to scripts through pm.request.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ScriptRequestInfo {
+    pub method: String,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: String,
+}
 
-    let header_sink = Rc::clone(&headers);
-    let query_sink = Rc::clone(&query);
-    let log_sink = Rc::clone(&logs);
-    let env_snapshot = env_vars.to_vec();
+/// Response metadata exposed to scripts through pm.response and legacy globals.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ScriptResponseInfo {
+    pub status: u16,
+    pub reason: String,
+    pub body: String,
+    pub headers: Vec<(String, String)>,
+    pub duration_ms: u64,
+}
 
-    let options =
-        ScriptOptions::new()
-            .with_ui(false)
-            .time_limit(SCRIPT_TIME_LIMIT)
-            .memory_limit(SCRIPT_MEMORY_LIMIT)
-            .on_log(move |level, message| {
-                log_sink.borrow_mut().push(format!("[{level:?}] {message}"));
-            })
-            .setup(move |host| {
-                let headers = Rc::clone(&header_sink);
-                let set_header = host.ctx().new_local_fn("setHeader", move |ctx, args| {
-                    if args.len() < 2 {
-                        return Err(ctx.type_error("setHeader(name, value) expects two arguments"));
-                    }
-                    match (ctx.as_str(args.get(0)), script_value(ctx, args.get(1))) {
-                        (Some(name), Some(value)) => {
-                            headers.borrow_mut().push((name, value));
-                            Ok(Val::UNDEFINED)
-                        }
-                        _ => Err(ctx.type_error(
-                            "setHeader(name, value) expects a string name and a value",
-                        )),
-                    }
-                });
-                host.global("setHeader", set_header);
+#[derive(Clone, Debug, Default)]
+struct ScriptState {
+    scopes: VariableScopes,
+    writes: Vec<VariableMutation>,
+    effect_headers: Vec<(String, String)>,
+    effect_query: Vec<(String, String)>,
+    tests: Vec<crate::state::draft::TestResult>,
+    request: ScriptRequestInfo,
+    response: Option<ScriptResponseInfo>,
+}
 
-                let query = Rc::clone(&query_sink);
-                let set_query = host.ctx().new_local_fn("setQuery", move |ctx, args| {
-                    if args.len() < 2 {
-                        return Err(ctx.type_error("setQuery(name, value) expects two arguments"));
-                    }
-                    match (ctx.as_str(args.get(0)), script_value(ctx, args.get(1))) {
-                        (Some(name), Some(value)) => {
-                            query.borrow_mut().push((name, value));
-                            Ok(Val::UNDEFINED)
-                        }
-                        _ => Err(ctx
-                            .type_error("setQuery(name, value) expects a string name and a value")),
-                    }
-                });
-                host.global("setQuery", set_query);
-
-                let env = env_snapshot.clone();
-                let get_env = host.ctx().new_local_fn("getEnv", move |ctx, args| {
-                    let key = ctx.as_str(args.get(0));
-                    match key.and_then(|key| env.iter().find(|(name, _)| name == &key)) {
-                        Some((_, value)) => Ok(ctx.new_str(value)),
-                        None => Ok(Val::UNDEFINED),
-                    }
-                });
-                host.global("getEnv", get_env);
-                Ok(())
-            });
-
-    let wrapped = format!("module.exports = {{ run() {{\n{source}\n}} }};");
-    let script = Script::with_options("apicraft-pre-request", Sources::single(wrapped), options);
-    if let Some(error) = script.error() {
-        return Err(error.message);
+fn value_text(ctx: &rune_psychoscript::HostCtx<'_>, value: Val) -> String {
+    if let Some(text) = ctx.as_str(value) {
+        return text;
     }
-    let module = script
-        .module()
-        .ok_or_else(|| "pre-request script module failed to load".to_owned())?;
-    let run = script
-        .with_ctx(|ctx| module.get_fn(ctx, "run"))
-        .flatten()
-        .ok_or_else(|| "pre-request script has no run() function".to_owned())?;
-    script.eval_fn(&run, &[]).map_err(|error| error.message)?;
+    match value {
+        Val::Undefined => "undefined".to_owned(),
+        Val::Null => "null".to_owned(),
+        Val::Bool(flag) => flag.to_string(),
+        Val::Num(number) => {
+            if number.fract() == 0.0 && number.is_finite() {
+                format!("{}", number as i64)
+            } else {
+                number.to_string()
+            }
+        }
+        _ => ctx.format_val(value),
+    }
+}
 
-    Ok(ScriptEffects {
-        headers: headers.borrow().clone(),
-        query: query.borrow().clone(),
-        logs: logs.borrow().clone(),
+#[derive(Clone, Debug)]
+enum ExpectVal {
+    Undefined,
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(String),
+    Other(String),
+}
+
+impl ExpectVal {
+    fn from_ctx(ctx: &rune_psychoscript::HostCtx<'_>, value: Val) -> Self {
+        match value {
+            Val::Undefined => Self::Undefined,
+            Val::Null => Self::Null,
+            Val::Bool(flag) => Self::Bool(flag),
+            Val::Num(number) => Self::Num(number),
+            _ => match ctx.as_str(value) {
+                Some(text) => Self::Str(text),
+                None => Self::Other(ctx.format_val(value)),
+            },
+        }
+    }
+
+    fn from_json(value: &serde_json::Value) -> Self {
+        match value {
+            serde_json::Value::Null => Self::Null,
+            serde_json::Value::Bool(flag) => Self::Bool(*flag),
+            serde_json::Value::Number(number) => Self::Num(number.as_f64().unwrap_or(0.0)),
+            serde_json::Value::String(text) => Self::Str(text.clone()),
+            other => Self::Other(other.to_string()),
+        }
+    }
+
+    fn text(&self) -> String {
+        match self {
+            Self::Undefined => "undefined".to_owned(),
+            Self::Null => "null".to_owned(),
+            Self::Bool(flag) => flag.to_string(),
+            Self::Num(number) => {
+                if number.fract() == 0.0 && number.is_finite() {
+                    format!("{}", *number as i64)
+                } else {
+                    number.to_string()
+                }
+            }
+            Self::Str(text) | Self::Other(text) => text.clone(),
+        }
+    }
+
+    fn as_f64(&self) -> Option<f64> {
+        match self {
+            Self::Num(number) => Some(*number),
+            Self::Str(text) => text.trim().parse().ok(),
+            _ => None,
+        }
+    }
+
+    fn truthy(&self) -> bool {
+        match self {
+            Self::Undefined | Self::Null => false,
+            Self::Bool(flag) => *flag,
+            Self::Num(number) => *number != 0.0 && !number.is_nan(),
+            Self::Str(text) | Self::Other(text) => !text.is_empty(),
+        }
+    }
+
+    fn length(&self) -> Option<usize> {
+        match self {
+            Self::Str(text) | Self::Other(text) => Some(text.chars().count()),
+            _ => None,
+        }
+    }
+
+    fn equals(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Num(a), Self::Num(b)) => (a - b).abs() < 1e-9,
+            (Self::Bool(a), Self::Bool(b)) => a == b,
+            (Self::Str(a), Self::Str(b)) | (Self::Other(a), Self::Other(b)) => a == b,
+            (Self::Null, Self::Null) | (Self::Undefined, Self::Undefined) => true,
+            (Self::Num(_), Self::Str(_)) | (Self::Str(_), Self::Num(_)) => {
+                match (self.as_f64(), other.as_f64()) {
+                    (Some(a), Some(b)) => (a - b).abs() < 1e-9,
+                    _ => false,
+                }
+            }
+            _ => self.text() == other.text(),
+        }
+    }
+}
+
+fn assertion_check(
+    ctx: &mut rune_psychoscript::HostCtx<'_>,
+    passed: bool,
+    negated: bool,
+    message: String,
+) -> Result<Val, Val> {
+    if passed != negated {
+        Ok(Val::UNDEFINED)
+    } else {
+        Err(ctx.error(&format!("assertion failed: {message}")))
+    }
+}
+
+fn make_assertion_leaf(
+    host: &mut rune_psychoscript::HostCtx<'_>,
+    actual: ExpectVal,
+    negated: bool,
+) -> Val {
+    let object = host.new_object(28);
+    macro_rules! add_method {
+        ($name:expr, $actual:ident, |$ctx:ident, $args:ident| $body:block) => {{
+            let method_actual = actual.clone();
+            let method = host.new_local_fn($name, move |$ctx, $args| {
+                let $actual = &method_actual;
+                $body
+            });
+            host.obj_set_str(object, $name, method);
+        }};
+    }
+
+    add_method!("equal", actual, |ctx, args| {
+        let expected = ExpectVal::from_ctx(ctx, args.get(0));
+        let passed = actual.equals(&expected);
+        assertion_check(
+            ctx,
+            passed,
+            negated,
+            format!("expected {} to equal {}", actual.text(), expected.text()),
+        )
+    });
+    let equal_fn = host.obj_get_str(object, "equal").unwrap_or(Val::UNDEFINED);
+    for alias in ["equals", "eql", "eqls"] {
+        host.obj_set_str(object, alias, equal_fn);
+    }
+
+    add_method!("include", actual, |ctx, args| {
+        let expected = ExpectVal::from_ctx(ctx, args.get(0));
+        let passed = actual.text().contains(&expected.text());
+        assertion_check(
+            ctx,
+            passed,
+            negated,
+            format!("expected {} to include {}", actual.text(), expected.text()),
+        )
+    });
+    let include_fn = host
+        .obj_get_str(object, "include")
+        .unwrap_or(Val::UNDEFINED);
+    for alias in ["includes", "contain", "contains"] {
+        host.obj_set_str(object, alias, include_fn);
+    }
+
+    add_method!("above", actual, |ctx, args| {
+        let expected = ExpectVal::from_ctx(ctx, args.get(0))
+            .as_f64()
+            .unwrap_or(f64::NAN);
+        let passed = actual.as_f64().is_some_and(|value| value > expected);
+        assertion_check(
+            ctx,
+            passed,
+            negated,
+            format!("expected {} to be above {}", actual.text(), expected),
+        )
+    });
+    let above_fn = host.obj_get_str(object, "above").unwrap_or(Val::UNDEFINED);
+    for alias in ["gt", "greaterThan"] {
+        host.obj_set_str(object, alias, above_fn);
+    }
+    add_method!("least", actual, |ctx, args| {
+        let expected = ExpectVal::from_ctx(ctx, args.get(0))
+            .as_f64()
+            .unwrap_or(f64::NAN);
+        let passed = actual.as_f64().is_some_and(|value| value >= expected);
+        assertion_check(
+            ctx,
+            passed,
+            negated,
+            format!("expected {} to be at least {}", actual.text(), expected),
+        )
+    });
+    let least_fn = host.obj_get_str(object, "least").unwrap_or(Val::UNDEFINED);
+    host.obj_set_str(object, "gte", least_fn);
+    add_method!("below", actual, |ctx, args| {
+        let expected = ExpectVal::from_ctx(ctx, args.get(0))
+            .as_f64()
+            .unwrap_or(f64::NAN);
+        let passed = actual.as_f64().is_some_and(|value| value < expected);
+        assertion_check(
+            ctx,
+            passed,
+            negated,
+            format!("expected {} to be below {}", actual.text(), expected),
+        )
+    });
+    let below_fn = host.obj_get_str(object, "below").unwrap_or(Val::UNDEFINED);
+    for alias in ["lt", "lessThan"] {
+        host.obj_set_str(object, alias, below_fn);
+    }
+    add_method!("most", actual, |ctx, args| {
+        let expected = ExpectVal::from_ctx(ctx, args.get(0))
+            .as_f64()
+            .unwrap_or(f64::NAN);
+        let passed = actual.as_f64().is_some_and(|value| value <= expected);
+        assertion_check(
+            ctx,
+            passed,
+            negated,
+            format!("expected {} to be at most {}", actual.text(), expected),
+        )
+    });
+    let most_fn = host.obj_get_str(object, "most").unwrap_or(Val::UNDEFINED);
+    host.obj_set_str(object, "lte", most_fn);
+    add_method!("ok", actual, |ctx, _args| {
+        let passed = actual.truthy();
+        assertion_check(
+            ctx,
+            passed,
+            negated,
+            format!("expected {} to be truthy", actual.text()),
+        )
+    });
+    add_method!("match", actual, |ctx, args| {
+        let pattern = ExpectVal::from_ctx(ctx, args.get(0)).text();
+        let text = actual.text();
+        let passed = regex::Regex::new(&pattern)
+            .map(|regex| regex.is_match(&text))
+            .unwrap_or(false);
+        assertion_check(
+            ctx,
+            passed,
+            negated,
+            format!("expected {text} to match {pattern}"),
+        )
+    });
+    add_method!("oneOf", actual, |ctx, args| {
+        let options = args.get(0);
+        let passed = if ctx.is_array(options) {
+            let len = ctx.array_len(options).unwrap_or(0);
+            (0..len).any(|index| {
+                ctx.array_get(options, index)
+                    .is_some_and(|item| actual.equals(&ExpectVal::from_ctx(ctx, item)))
+            })
+        } else {
+            false
+        };
+        assertion_check(
+            ctx,
+            passed,
+            negated,
+            format!(
+                "expected {} to be one of {}",
+                actual.text(),
+                value_text(ctx, options)
+            ),
+        )
+    });
+    add_method!("property", actual, |ctx, args| {
+        let name = ExpectVal::from_ctx(ctx, args.get(0)).text();
+        let parsed: Option<serde_json::Value> = serde_json::from_str(&actual.text()).ok();
+        let found = parsed.as_ref().and_then(|value| value.get(&name));
+        let passed = match found {
+            Some(value) if args.len() >= 2 => actual_property_equals(ctx, value, args.get(1)),
+            Some(_) => true,
+            None => false,
+        };
+        assertion_check(
+            ctx,
+            passed,
+            negated,
+            format!("expected object to have property {name}"),
+        )
+    });
+    add_method!("lengthOf", actual, |ctx, args| {
+        let expected = ExpectVal::from_ctx(ctx, args.get(0))
+            .as_f64()
+            .unwrap_or(-1.0);
+        let passed = actual.length().is_some_and(|len| len as f64 == expected);
+        assertion_check(
+            ctx,
+            passed,
+            negated,
+            format!("expected {} to have length {}", actual.text(), expected),
+        )
+    });
+    let length_fn = host
+        .obj_get_str(object, "lengthOf")
+        .unwrap_or(Val::UNDEFINED);
+    host.obj_set_str(object, "length", length_fn);
+    add_method!("empty", actual, |ctx, _args| {
+        let passed = actual.length() == Some(0);
+        assertion_check(
+            ctx,
+            passed,
+            negated,
+            format!("expected {} to be empty", actual.text()),
+        )
+    });
+    add_method!("null", actual, |ctx, _args| {
+        let passed = matches!(*actual, ExpectVal::Null);
+        assertion_check(ctx, passed, negated, "expected null".to_owned())
+    });
+    add_method!("undefined", actual, |ctx, _args| {
+        let passed = matches!(*actual, ExpectVal::Undefined);
+        assertion_check(ctx, passed, negated, "expected undefined".to_owned())
+    });
+    add_method!("true", actual, |ctx, _args| {
+        let passed = matches!(*actual, ExpectVal::Bool(true));
+        assertion_check(ctx, passed, negated, "expected true".to_owned())
+    });
+    add_method!("false", actual, |ctx, _args| {
+        let passed = matches!(*actual, ExpectVal::Bool(false));
+        assertion_check(ctx, passed, negated, "expected false".to_owned())
+    });
+    object
+}
+
+fn actual_property_equals(
+    ctx: &rune_psychoscript::HostCtx<'_>,
+    property: &serde_json::Value,
+    expected: Val,
+) -> bool {
+    ExpectVal::from_json(property).equals(&ExpectVal::from_ctx(ctx, expected))
+}
+
+const ASSERTION_METHODS: &[&str] = &[
+    "equal",
+    "equals",
+    "eql",
+    "eqls",
+    "include",
+    "includes",
+    "contain",
+    "contains",
+    "above",
+    "gt",
+    "greaterThan",
+    "least",
+    "gte",
+    "below",
+    "lt",
+    "lessThan",
+    "most",
+    "lte",
+    "ok",
+    "match",
+    "oneOf",
+    "property",
+    "lengthOf",
+    "length",
+    "empty",
+    "null",
+    "undefined",
+    "true",
+    "false",
+];
+const ASSERTION_ALIASES: &[&str] = &[
+    "to", "be", "been", "is", "that", "which", "and", "has", "have", "with", "at", "of", "same",
+    "but", "does", "still", "also", "deep", "own",
+];
+
+fn assertion_layer(
+    ctx: &mut rune_psychoscript::HostCtx<'_>,
+    methods: Val,
+    alias_target: Val,
+    negated_target: Option<Val>,
+) -> Val {
+    let object = ctx.new_object(ASSERTION_METHODS.len() + ASSERTION_ALIASES.len() + 1);
+    let method_values: Vec<(&str, Val)> = ASSERTION_METHODS
+        .iter()
+        .filter_map(|name| ctx.obj_get_str(methods, name).map(|value| (*name, value)))
+        .collect();
+    for (name, value) in method_values {
+        ctx.obj_set_str(object, name, value);
+    }
+    for alias in ASSERTION_ALIASES {
+        ctx.obj_set_str(object, alias, alias_target);
+    }
+    if let Some(negated_target) = negated_target {
+        ctx.obj_set_str(object, "not", negated_target);
+    }
+    object
+}
+
+fn make_assertion(host: &mut rune_psychoscript::HostCtx<'_>, actual: Val, negated: bool) -> Val {
+    let actual = ExpectVal::from_ctx(host, actual);
+    let methods_neg = make_assertion_leaf(host, actual.clone(), true);
+    let alias_neg1 = assertion_layer(host, methods_neg, methods_neg, None);
+    let alias_neg2 = assertion_layer(host, methods_neg, alias_neg1, None);
+    if negated {
+        return alias_neg2;
+    }
+    let methods_pos = make_assertion_leaf(host, actual, false);
+    let alias_pos1 = assertion_layer(host, methods_pos, methods_pos, Some(alias_neg1));
+    assertion_layer(host, methods_pos, alias_pos1, Some(alias_neg2))
+}
+
+fn make_scope_api(
+    ctx: &mut rune_psychoscript::HostCtx<'_>,
+    state: Rc<RefCell<ScriptState>>,
+    scope: VariableScope,
+    merged_get: bool,
+) -> Val {
+    let object = ctx.new_object(4);
+    let st = state.clone();
+    let get = ctx.new_local_fn("get", move |ctx, args| {
+        let name = value_text(ctx, args.get(0));
+        let st = st.borrow();
+        let value = if merged_get {
+            st.scopes.get(&name)
+        } else {
+            st.scopes.get_in(scope, &name)
+        };
+        Ok(match value {
+            Some(value) => ctx.new_str(value),
+            None => Val::UNDEFINED,
+        })
+    });
+    ctx.obj_set_str(object, "get", get);
+    let st = state.clone();
+    let set = ctx.new_local_fn("set", move |ctx, args| {
+        let name = value_text(ctx, args.get(0));
+        let value = script_value(ctx, args.get(1)).unwrap_or_default();
+        let mut st = st.borrow_mut();
+        st.scopes.set_in(scope, &name, value.clone());
+        st.writes.push(VariableMutation::set(scope, name, value));
+        Ok(Val::UNDEFINED)
+    });
+    ctx.obj_set_str(object, "set", set);
+    let st = state.clone();
+    let unset = ctx.new_local_fn("unset", move |ctx, args| {
+        let name = value_text(ctx, args.get(0));
+        let mut st = st.borrow_mut();
+        st.scopes.unset_in(scope, &name);
+        st.writes.push(VariableMutation::unset(scope, name));
+        Ok(Val::UNDEFINED)
+    });
+    ctx.obj_set_str(object, "unset", unset);
+    let st = state;
+    let has = ctx.new_local_fn("has", move |ctx, args| {
+        let name = value_text(ctx, args.get(0));
+        let st = st.borrow();
+        let exists = if merged_get {
+            st.scopes.get(&name).is_some()
+        } else {
+            st.scopes.get_in(scope, &name).is_some()
+        };
+        Ok(Val::Bool(exists))
+    });
+    ctx.obj_set_str(object, "has", has);
+    object
+}
+
+fn header_arg(
+    ctx: &mut rune_psychoscript::HostCtx<'_>,
+    args: rune_psychoscript::DirectArgs<'_>,
+) -> (String, String) {
+    let first = args.get(0);
+    if ctx.is_plain_object(first) {
+        let name = ctx
+            .obj_get_str(first, "key")
+            .or_else(|| ctx.obj_get_str(first, "name"))
+            .map(|value| value_text(ctx, value))
+            .unwrap_or_default();
+        let value = ctx
+            .obj_get_str(first, "value")
+            .map(|value| value_text(ctx, value))
+            .unwrap_or_default();
+        (name, value)
+    } else {
+        let value = if args.len() > 1 {
+            value_text(ctx, args.get(1))
+        } else {
+            String::new()
+        };
+        (value_text(ctx, first), value)
+    }
+}
+
+fn make_headers_api(
+    ctx: &mut rune_psychoscript::HostCtx<'_>,
+    state: Rc<RefCell<ScriptState>>,
+    response_side: bool,
+) -> Val {
+    let object = ctx.new_object(6);
+    let st = state.clone();
+    let get = ctx.new_local_fn("get", move |ctx, args| {
+        let name = value_text(ctx, args.get(0));
+        let st = st.borrow();
+        let headers = if response_side {
+            st.response
+                .as_ref()
+                .map(|response| response.headers.clone())
+                .unwrap_or_default()
+        } else {
+            st.request.headers.clone()
+        };
+        Ok(headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(&name))
+            .map(|(_, value)| ctx.new_str(value))
+            .unwrap_or(Val::UNDEFINED))
+    });
+    ctx.obj_set_str(object, "get", get);
+    let st = state.clone();
+    let has = ctx.new_local_fn("has", move |ctx, args| {
+        let name = value_text(ctx, args.get(0));
+        let st = st.borrow();
+        let found = if response_side {
+            st.response.as_ref().is_some_and(|response| {
+                response
+                    .headers
+                    .iter()
+                    .any(|(key, _)| key.eq_ignore_ascii_case(&name))
+            })
+        } else {
+            st.request
+                .headers
+                .iter()
+                .any(|(key, _)| key.eq_ignore_ascii_case(&name))
+        };
+        Ok(Val::Bool(found))
+    });
+    ctx.obj_set_str(object, "has", has);
+    if !response_side {
+        let st = state.clone();
+        let add = ctx.new_local_fn("add", move |ctx, args| {
+            let (name, value) = header_arg(ctx, args);
+            let mut st = st.borrow_mut();
+            st.effect_headers.push((name.clone(), value.clone()));
+            st.request.headers.push((name, value));
+            Ok(Val::UNDEFINED)
+        });
+        ctx.obj_set_str(object, "add", add);
+        let st = state.clone();
+        let upsert = ctx.new_local_fn("upsert", move |ctx, args| {
+            let (name, value) = header_arg(ctx, args);
+            let mut st = st.borrow_mut();
+            st.request
+                .headers
+                .retain(|(key, _)| !key.eq_ignore_ascii_case(&name));
+            st.request.headers.push((name.clone(), value.clone()));
+            st.effect_headers
+                .retain(|(key, _)| !key.eq_ignore_ascii_case(&name));
+            st.effect_headers.push((name, value));
+            Ok(Val::UNDEFINED)
+        });
+        ctx.obj_set_str(object, "upsert", upsert);
+        let st = state;
+        let remove = ctx.new_local_fn("remove", move |ctx, args| {
+            let name = value_text(ctx, args.get(0));
+            let mut st = st.borrow_mut();
+            st.request
+                .headers
+                .retain(|(key, _)| !key.eq_ignore_ascii_case(&name));
+            st.effect_headers
+                .retain(|(key, _)| !key.eq_ignore_ascii_case(&name));
+            Ok(Val::UNDEFINED)
+        });
+        ctx.obj_set_str(object, "remove", remove);
+    }
+    object
+}
+
+fn make_response_object(
+    ctx: &mut rune_psychoscript::HostCtx<'_>,
+    state: Rc<RefCell<ScriptState>>,
+) -> Val {
+    let response = state.borrow().response.clone().unwrap_or_default();
+    let object = ctx.new_object(8);
+    ctx.obj_set_str(object, "code", Val::Num(f64::from(response.status)));
+    let status_val = ctx.new_str(&response.reason);
+    ctx.obj_set_str(object, "status", status_val);
+    ctx.obj_set_str(
+        object,
+        "responseTime",
+        Val::Num(response.duration_ms as f64),
+    );
+    let headers = make_headers_api(ctx, state.clone(), true);
+    ctx.obj_set_str(object, "headers", headers);
+    let st = state.clone();
+    let text_fn = ctx.new_local_fn("text", move |ctx, _args| {
+        let body = st
+            .borrow()
+            .response
+            .as_ref()
+            .map(|response| response.body.clone())
+            .unwrap_or_default();
+        Ok(ctx.new_str(&body))
+    });
+    ctx.obj_set_str(object, "text", text_fn);
+    let st = state;
+    let json_fn = ctx.new_local_fn("json", move |ctx, _args| {
+        let body = st
+            .borrow()
+            .response
+            .as_ref()
+            .map(|response| response.body.clone())
+            .unwrap_or_default();
+        ctx.parse_json(&body)
+    });
+    ctx.obj_set_str(object, "json", json_fn);
+    object
+}
+
+fn make_request_object(
+    ctx: &mut rune_psychoscript::HostCtx<'_>,
+    state: Rc<RefCell<ScriptState>>,
+) -> Val {
+    let request = state.borrow().request.clone();
+    let object = ctx.new_object(6);
+    let url_val = ctx.new_str(&request.url);
+    let method_val = ctx.new_str(&request.method);
+    let body_val = ctx.new_str(&request.body);
+    ctx.obj_set_str(object, "url", url_val);
+    ctx.obj_set_str(object, "method", method_val);
+    ctx.obj_set_str(object, "body", body_val);
+    let headers = make_headers_api(ctx, state, false);
+    ctx.obj_set_str(object, "headers", headers);
+    object
+}
+
+fn make_send_request(ctx: &mut rune_psychoscript::HostCtx<'_>) -> Val {
+    ctx.new_local_fn("sendRequest", move |ctx, args| {
+        let target = args.get(0);
+        let (method, url) = if let Some(url) = ctx.as_str(target) {
+            ("GET".to_owned(), url)
+        } else if ctx.is_plain_object(target) {
+            let url_val = ctx.obj_get_str(target, "url").unwrap_or(Val::UNDEFINED);
+            let url = if let Some(url) = ctx.as_str(url_val) {
+                url
+            } else if ctx.is_plain_object(url_val) {
+                let raw = ctx.obj_get_str(url_val, "raw").unwrap_or(Val::UNDEFINED);
+                ctx.as_str(raw).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let method = ctx
+                .obj_get_str(target, "method")
+                .and_then(|value| ctx.as_str(value))
+                .unwrap_or_else(|| "GET".to_owned());
+            (method, url)
+        } else {
+            return Err(ctx.type_error("pm.sendRequest expects a URL or options object"));
+        };
+        if url.trim().is_empty() {
+            return Err(ctx.error("pm.sendRequest requires a URL"));
+        }
+        let mut headers: Vec<(String, String)> = Vec::new();
+        if ctx.is_plain_object(target)
+            && let Some(header_val) = ctx
+                .obj_get_str(target, "header")
+                .or_else(|| ctx.obj_get_str(target, "headers"))
+        {
+            if ctx.is_plain_object(header_val) {
+                let ctx_ref: &rune_psychoscript::HostCtx<'_> = &*ctx;
+                let mut pairs: Vec<(String, String)> = Vec::new();
+                ctx_ref.obj_for_each(header_val, |name, value| {
+                    pairs.push((name.to_owned(), value_text(ctx_ref, value)));
+                });
+                headers.extend(pairs);
+            } else if ctx.is_array(header_val) {
+                let len = ctx.array_len(header_val).unwrap_or(0);
+                for index in 0..len {
+                    let item = ctx.array_get(header_val, index).unwrap_or(Val::UNDEFINED);
+                    let name = ctx
+                        .obj_get_str(item, "key")
+                        .or_else(|| ctx.obj_get_str(item, "name"))
+                        .map(|value| value_text(ctx, value))
+                        .unwrap_or_default();
+                    let value = ctx
+                        .obj_get_str(item, "value")
+                        .map(|value| value_text(ctx, value))
+                        .unwrap_or_default();
+                    if !name.is_empty() {
+                        headers.push((name, value));
+                    }
+                }
+            }
+        }
+        let body = if ctx.is_plain_object(target) {
+            let body_val = ctx.obj_get_str(target, "body").unwrap_or(Val::UNDEFINED);
+            if ctx.is_plain_object(body_val) {
+                let raw = ctx.obj_get_str(body_val, "raw").unwrap_or(Val::UNDEFINED);
+                if raw.is_nullish() {
+                    String::new()
+                } else {
+                    value_text(ctx, raw)
+                }
+            } else if body_val.is_nullish() {
+                String::new()
+            } else {
+                value_text(ctx, body_val)
+            }
+        } else {
+            String::new()
+        };
+        let method = http::Method::from_bytes(method.trim().to_ascii_uppercase().as_bytes())
+            .unwrap_or(http::Method::GET);
+        let compiled = CompiledRequest {
+            method,
+            url,
+            headers,
+            body: body.into_bytes(),
+            strip_on_redirect: Vec::new(),
+        };
+        let outcome = execute_http(
+            compiled,
+            AppSettings::default(),
+            tokio_util::sync::CancellationToken::new(),
+            None,
+        )
+        .map_err(|err| ctx.error(&format!("pm.sendRequest failed: {err}")))?;
+        let response = outcome.response;
+        let body = response.body_for_processing();
+        if let Some(path) = &response.body_file {
+            fs::remove_file(path).ok();
+        }
+        let info = ScriptResponseInfo {
+            status: response.status,
+            reason: response.reason.clone(),
+            body,
+            headers: response.headers.clone(),
+            duration_ms: response.duration_ms,
+        };
+        let temp_state = Rc::new(RefCell::new(ScriptState {
+            response: Some(info),
+            ..ScriptState::default()
+        }));
+        let response_object = make_response_object(ctx, temp_state);
+        if ctx.is_fn(args.get(1)) {
+            ctx.call_fn_val(args.get(1), Val::UNDEFINED, &[Val::Null, response_object])?;
+            Ok(Val::UNDEFINED)
+        } else {
+            Ok(response_object)
+        }
     })
 }
 
-/// Runs post-response test assertions in a sandboxed PsychoScript VM.
-///
-/// Exposes response data as globals:
-/// `pm_response_status_code`, `pm_response_status_reason`, `pm_response_body`,
-/// `pm_response_headers` (object).
-/// Exposes `pm.assert(condition, name)` for assertions.
-/// Returns a vector of test results.
-pub(crate) fn run_post_response_script(
+fn install_pm_api(
+    ctx: &mut rune_psychoscript::HostCtx<'_>,
+    state: Rc<RefCell<ScriptState>>,
+    with_response: bool,
+) {
+    let st = state.clone();
+    let set_header = ctx.new_local_fn("setHeader", move |ctx, args| {
+        if args.len() < 2 {
+            return Err(ctx.type_error("setHeader(name, value) expects two arguments"));
+        }
+        match (ctx.as_str(args.get(0)), script_value(ctx, args.get(1))) {
+            (Some(name), Some(value)) => {
+                st.borrow_mut().effect_headers.push((name, value));
+                Ok(Val::UNDEFINED)
+            }
+            _ => Err(ctx.type_error("setHeader(name, value) expects a string name and a value")),
+        }
+    });
+    ctx.set_global("setHeader", set_header);
+
+    let st = state.clone();
+    let set_query = ctx.new_local_fn("setQuery", move |ctx, args| {
+        if args.len() < 2 {
+            return Err(ctx.type_error("setQuery(name, value) expects two arguments"));
+        }
+        match (ctx.as_str(args.get(0)), script_value(ctx, args.get(1))) {
+            (Some(name), Some(value)) => {
+                st.borrow_mut().effect_query.push((name, value));
+                Ok(Val::UNDEFINED)
+            }
+            _ => Err(ctx.type_error("setQuery(name, value) expects a string name and a value")),
+        }
+    });
+    ctx.set_global("setQuery", set_query);
+
+    let st = state.clone();
+    let get_env = ctx.new_local_fn("getEnv", move |ctx, args| {
+        let key = ctx.as_str(args.get(0));
+        Ok(key
+            .and_then(|key| st.borrow().scopes.get(&key).map(str::to_owned))
+            .map(|value| ctx.new_str(&value))
+            .unwrap_or(Val::UNDEFINED))
+    });
+    ctx.set_global("getEnv", get_env);
+
+    let pm = ctx.new_object(16);
+
+    let st = state.clone();
+    let pm_assert = ctx.new_local_fn("assert", move |ctx, args| {
+        if args.len() < 2 {
+            return Err(ctx.type_error("assert(condition, name) expects two arguments"));
+        }
+        let condition = args.get(0).as_bool().unwrap_or(false);
+        let name = ctx
+            .as_str(args.get(1))
+            .map(|s| s.to_owned())
+            .unwrap_or_else(|| "unnamed test".to_owned());
+        st.borrow_mut().tests.push(crate::state::draft::TestResult {
+            name,
+            passed: condition,
+            error: if condition {
+                None
+            } else {
+                Some("assertion failed".to_owned())
+            },
+        });
+        Ok(Val::UNDEFINED)
+    });
+    ctx.obj_set_str(pm, "assert", pm_assert);
+
+    let st = state.clone();
+    let pm_test = ctx.new_local_fn("test", move |ctx, args| {
+        let name = ctx
+            .as_str(args.get(0))
+            .unwrap_or_else(|| "unnamed test".to_owned());
+        let callback = args.get(1);
+        let outcome = if ctx.is_fn(callback) {
+            ctx.call_fn_val(callback, Val::UNDEFINED, &[])
+        } else {
+            Err(ctx.type_error("pm.test(name, fn) expects a function"))
+        };
+        let result = match outcome {
+            Ok(_) => crate::state::draft::TestResult {
+                name,
+                passed: true,
+                error: None,
+            },
+            Err(error) => crate::state::draft::TestResult {
+                name,
+                passed: false,
+                error: Some(ctx.format_val(error)),
+            },
+        };
+        st.borrow_mut().tests.push(result);
+        Ok(Val::UNDEFINED)
+    });
+    ctx.obj_set_str(pm, "test", pm_test);
+
+    let pm_expect = ctx.new_local_fn("expect", |ctx, args| {
+        Ok(make_assertion(ctx, args.get(0), false))
+    });
+    ctx.obj_set_str(pm, "expect", pm_expect);
+
+    let env_api = make_scope_api(ctx, state.clone(), VariableScope::Environment, false);
+    ctx.obj_set_str(pm, "environment", env_api);
+    let collection_api = make_scope_api(ctx, state.clone(), VariableScope::Collection, false);
+    ctx.obj_set_str(pm, "collectionVariables", collection_api);
+    let globals_api = make_scope_api(ctx, state.clone(), VariableScope::Global, false);
+    ctx.obj_set_str(pm, "globals", globals_api);
+    let variables_api = make_scope_api(ctx, state.clone(), VariableScope::Local, true);
+    ctx.obj_set_str(pm, "variables", variables_api);
+
+    let request_obj = make_request_object(ctx, state.clone());
+    ctx.obj_set_str(pm, "request", request_obj);
+    if with_response {
+        let response_obj = make_response_object(ctx, state.clone());
+        ctx.obj_set_str(pm, "response", response_obj);
+        if let Some(response) = state.borrow().response.clone() {
+            let code = ctx.new_str(&response.status.to_string());
+            let reason = ctx.new_str(&response.reason);
+            let body = ctx.new_str(&response.body);
+            ctx.set_global("pm_response_status_code", code);
+            ctx.set_global("pm_response_status_reason", reason);
+            ctx.set_global("pm_response_body", body);
+            let headers = ctx.new_object(response.headers.len());
+            for (name, value) in &response.headers {
+                let val = ctx.new_str(value);
+                ctx.obj_set_str(headers, name, val);
+            }
+            ctx.set_global("pm_response_headers", headers);
+        }
+    }
+
+    let send_request = make_send_request(ctx);
+    ctx.obj_set_str(pm, "sendRequest", send_request);
+
+    ctx.set_global("pm", pm);
+}
+
+fn run_script_source(
     source: &str,
-    status_code: u16,
-    status_reason: &str,
-    body: &str,
-    headers: &[(String, String)],
-) -> Vec<crate::state::draft::TestResult> {
-    let test_results = Rc::new(RefCell::new(Vec::<crate::state::draft::TestResult>::new()));
-    let logs = Rc::new(RefCell::new(Vec::<String>::new()));
-
-    let results_sink = Rc::clone(&test_results);
-    let log_sink = Rc::clone(&logs);
-    let reason_owned = status_reason.to_owned();
-    let body_owned = body.to_owned();
-    let headers_owned: Vec<(String, String)> = headers.to_vec();
-    let status_code_owned = status_code;
-
+    script_name: &str,
+    state: Rc<RefCell<ScriptState>>,
+    with_response: bool,
+    logs: Rc<RefCell<Vec<String>>>,
+) -> Result<(), String> {
+    let log_sink = logs;
     let options = ScriptOptions::new()
         .with_ui(false)
         .time_limit(SCRIPT_TIME_LIMIT)
@@ -521,91 +1345,135 @@ pub(crate) fn run_post_response_script(
         })
         .setup(move |host| {
             let ctx = host.ctx();
-
-            // Expose response data as globals.
-            let status_code_val = ctx.new_str(&status_code_owned.to_string());
-            let reason_val = ctx.new_str(&reason_owned);
-            let body_val = ctx.new_str(&body_owned);
-            ctx.set_global("pm_response_status_code", status_code_val);
-            ctx.set_global("pm_response_status_reason", reason_val);
-            ctx.set_global("pm_response_body", body_val);
-
-            // Expose headers as an object.
-            let headers_obj = ctx.new_object(headers_owned.len());
-            for (name, value) in &headers_owned {
-                let val = ctx.new_str(value);
-                ctx.obj_set_str(headers_obj, name, val);
-            }
-            ctx.set_global("pm_response_headers", headers_obj);
-
-            // pm.assert(condition, name) - record a test result.
-            let results = Rc::clone(&results_sink);
-            let pm_assert = ctx.new_local_fn("assert", move |ctx, args| {
-                if args.len() < 2 {
-                    return Err(ctx.type_error("assert(condition, name) expects two arguments"));
-                }
-                let condition = args.get(0).as_bool().unwrap_or(false);
-                let name = ctx
-                    .as_str(args.get(1))
-                    .map(|s| s.to_owned())
-                    .unwrap_or_else(|| "unnamed test".to_owned());
-                results.borrow_mut().push(crate::state::draft::TestResult {
-                    name,
-                    passed: condition,
-                    error: if condition {
-                        None
-                    } else {
-                        Some("assertion failed".to_owned())
-                    },
-                });
-                Ok(Val::UNDEFINED)
-            });
-            let pm_obj = ctx.new_object(1);
-            ctx.obj_set_str(pm_obj, "assert", pm_assert);
-            ctx.set_global("pm", pm_obj);
+            install_pm_api(ctx, state.clone(), with_response);
             Ok(())
         });
-
     let wrapped = format!("module.exports = {{ run() {{\n{source}\n}} }};");
-    let script = Script::with_options("apicraft-post-response", Sources::single(wrapped), options);
+    let script = Script::with_options(script_name, Sources::single(wrapped), options);
     if let Some(error) = script.error() {
-        return vec![crate::state::draft::TestResult {
-            name: "test script load error".to_owned(),
-            passed: false,
-            error: Some(error.message),
-        }];
+        return Err(error.message);
     }
-    let module = match script.module() {
-        Some(m) => m,
-        None => {
-            return vec![crate::state::draft::TestResult {
-                name: "test script module error".to_owned(),
-                passed: false,
-                error: Some("module failed to load".to_owned()),
-            }];
-        }
+    let module = script
+        .module()
+        .ok_or_else(|| "script module failed to load".to_owned())?;
+    let run = script
+        .with_ctx(|ctx| module.get_fn(ctx, "run"))
+        .flatten()
+        .ok_or_else(|| "script has no run() function".to_owned())?;
+    script
+        .eval_fn(&run, &[])
+        .map(|_| ())
+        .map_err(|error| error.message)
+}
+
+/// Runs pre-request scripts with Postman-style pm.* API and layered variable scopes.
+pub(crate) fn run_pre_request_script_with(
+    source: &str,
+    scopes: &VariableScopes,
+    request: &ScriptRequestInfo,
+) -> Result<(ScriptEffects, VariableScopes, Vec<VariableMutation>), String> {
+    let state = Rc::new(RefCell::new(ScriptState {
+        scopes: scopes.clone(),
+        request: request.clone(),
+        ..ScriptState::default()
+    }));
+    let logs = Rc::new(RefCell::new(Vec::new()));
+    run_script_source(
+        source,
+        "apicraft-pre-request",
+        state.clone(),
+        false,
+        logs.clone(),
+    )?;
+    let st = state.borrow();
+    let effects = ScriptEffects {
+        headers: st.effect_headers.clone(),
+        query: st.effect_query.clone(),
+        logs: logs.borrow().clone(),
+        variable_writes: st.writes.clone(),
     };
-    let run = match script.with_ctx(|ctx| module.get_fn(ctx, "run")).flatten() {
-        Some(r) => r,
-        None => {
-            return vec![crate::state::draft::TestResult {
-                name: "test script run error".to_owned(),
-                passed: false,
-                error: Some("no run() function".to_owned()),
-            }];
-        }
-    };
-    if let Err(error) = script.eval_fn(&run, &[]) {
-        test_results
+    Ok((effects, st.scopes.clone(), st.writes.clone()))
+}
+
+/// Backwards-compatible pre-request entry point using env vars as the environment scope.
+#[allow(dead_code)]
+pub(crate) fn run_pre_request_script(
+    source: &str,
+    env_vars: &[(String, String)],
+) -> Result<ScriptEffects, String> {
+    let scopes = VariableScopes::from_effective(env_vars);
+    let (effects, _, _) =
+        run_pre_request_script_with(source, &scopes, &ScriptRequestInfo::default())?;
+    Ok(effects)
+}
+
+/// Runs one post-response script with the pm.* API, returning tests, scopes, writes and logs.
+pub(crate) fn run_post_response_script_with(
+    source: &str,
+    scopes: &VariableScopes,
+    request: &ScriptRequestInfo,
+    response: &ScriptResponseInfo,
+) -> (
+    Vec<crate::state::draft::TestResult>,
+    VariableScopes,
+    Vec<VariableMutation>,
+    Vec<String>,
+) {
+    let state = Rc::new(RefCell::new(ScriptState {
+        scopes: scopes.clone(),
+        request: request.clone(),
+        response: Some(response.clone()),
+        ..ScriptState::default()
+    }));
+    let logs = Rc::new(RefCell::new(Vec::new()));
+    if let Err(message) = run_script_source(
+        source,
+        "apicraft-post-response",
+        state.clone(),
+        true,
+        logs.clone(),
+    ) {
+        state
             .borrow_mut()
+            .tests
             .push(crate::state::draft::TestResult {
                 name: "test script error".to_owned(),
                 passed: false,
-                error: Some(error.message),
+                error: Some(message),
             });
     }
+    let st = state.borrow();
+    (
+        st.tests.clone(),
+        st.scopes.clone(),
+        st.writes.clone(),
+        logs.borrow().clone(),
+    )
+}
 
-    test_results.borrow().clone()
+/// Backwards-compatible post-response entry point.
+#[allow(dead_code)]
+pub(crate) fn run_post_response_script(
+    source: &str,
+    status_code: u16,
+    status_reason: &str,
+    body: &str,
+    headers: &[(String, String)],
+) -> Vec<crate::state::draft::TestResult> {
+    let response = ScriptResponseInfo {
+        status: status_code,
+        reason: status_reason.to_owned(),
+        body: body.to_owned(),
+        headers: headers.to_vec(),
+        duration_ms: 0,
+    };
+    let (tests, _, _, _) = run_post_response_script_with(
+        source,
+        &VariableScopes::default(),
+        &ScriptRequestInfo::default(),
+        &response,
+    );
+    tests
 }
 
 /// Host header/query values keep strings as-is and stringify other non-nullish JS values

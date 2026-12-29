@@ -384,3 +384,198 @@ fn deleting_a_request_cancels_its_in_flight_token() {
         "deleting a node must cancel its in-flight transport token"
     );
 }
+
+#[test]
+fn pre_request_pm_api_writes_scoped_variables_and_headers() {
+    use super::http::{ScriptRequestInfo, run_pre_request_script_with};
+    let scopes = VariableScopes::from_layers(
+        vec![("g".into(), "global".into())],
+        vec![("c".into(), "collection".into())],
+        vec![],
+        vec![("e".into(), "env".into())],
+        vec![("l".into(), "local".into())],
+    );
+    let info = ScriptRequestInfo {
+        method: "GET".into(),
+        url: "https://api.test/items".into(),
+        headers: vec![("X-Base".into(), "1".into())],
+        body: String::new(),
+    };
+    let source = r#"
+        setHeader("X-Legacy", "legacy");
+        pm.request.headers.add({ key: "X-Pm-Header", value: "added" });
+        pm.request.headers.upsert({ key: "X-Base", value: "2" });
+        pm.environment.set("e2", "env2");
+        pm.collectionVariables.set("c2", "col2");
+        pm.globals.set("g2", "glob2");
+        pm.variables.set("l2", "local2");
+        pm.environment.unset("e");
+        console.log("from-script");
+    "#;
+    let (effects, updated, writes) =
+        run_pre_request_script_with(source, &scopes, &info).expect("pre script runs");
+    assert!(
+        effects
+            .headers
+            .iter()
+            .any(|(n, v)| n == "X-Pm-Header" && v == "added")
+    );
+    assert!(
+        effects
+            .headers
+            .iter()
+            .any(|(n, v)| n == "X-Legacy" && v == "legacy")
+    );
+    assert!(updated.get_in(VariableScope::Environment, "e2") == Some("env2"));
+    assert!(updated.get_in(VariableScope::Collection, "c2") == Some("col2"));
+    assert!(updated.get_in(VariableScope::Global, "g2") == Some("glob2"));
+    assert_eq!(updated.get("l2"), Some("local2"));
+    assert_eq!(updated.get("e"), None);
+    assert!(effects.logs.iter().any(|line| line.contains("from-script")));
+    assert_eq!(writes.len(), 5);
+}
+
+#[test]
+fn post_response_pm_api_runs_tests_json_expect_and_writes() {
+    use super::http::{ScriptRequestInfo, ScriptResponseInfo, run_post_response_script_with};
+    let response = ScriptResponseInfo {
+        status: 200,
+        reason: "OK".into(),
+        body: r#"{"token":"abc","count":2}"#.into(),
+        headers: vec![("X-Trace".into(), "trace-1".into())],
+        duration_ms: 12,
+    };
+    let request = ScriptRequestInfo {
+        method: "GET".into(),
+        url: "https://api.test/token".into(),
+        ..ScriptRequestInfo::default()
+    };
+    let source = r#"
+        pm.test("status ok", function() {
+            pm.expect(pm.response.code).to.equal(200);
+            pm.expect(pm.response.json().token).to.equal("abc");
+            pm.expect(pm.response.json().count).to.be.above(1);
+            pm.expect(pm.response.headers.get("x-trace")).to.equal("trace-1");
+            pm.expect("hello world").to.include("world");
+        });
+        pm.test("failing", function() {
+            pm.expect(pm.response.json().token).to.equal("wrong");
+        });
+        pm.environment.set("saved", "yes");
+        pm.collectionVariables.set("col", "v");
+        pm.globals.set("glob", "1");
+        pm.variables.set("local", "L");
+    "#;
+    let (tests, scopes, writes, _logs) =
+        run_post_response_script_with(source, &VariableScopes::default(), &request, &response);
+    assert_eq!(tests.len(), 2, "{tests:?}");
+    assert!(tests[0].passed, "{tests:?}");
+    assert!(!tests[1].passed, "{tests:?}");
+    assert_eq!(
+        scopes.get_in(VariableScope::Environment, "saved"),
+        Some("yes")
+    );
+    assert_eq!(scopes.get_in(VariableScope::Collection, "col"), Some("v"));
+    assert_eq!(scopes.get_in(VariableScope::Global, "glob"), Some("1"));
+    assert_eq!(scopes.get("local"), Some("L"));
+    assert_eq!(writes.len(), 4);
+}
+
+#[test]
+fn variable_mutations_update_globals_collection_environment_and_folder() {
+    let mut state = PostmanState::default();
+    let folder_id = state.active_workspace().tree[0].id();
+    let request_id = state.request_id_named("Get hello").unwrap();
+    let mutations = vec![
+        VariableMutation::set(VariableScope::Global, "g", "1"),
+        VariableMutation::set(VariableScope::Collection, "c", "2"),
+        VariableMutation::set(VariableScope::Environment, "e", "3"),
+        VariableMutation::set(VariableScope::Folder, "f", "4"),
+    ];
+    state.apply_variable_mutations(&mutations, Some(request_id));
+    assert!(
+        state
+            .globals
+            .iter()
+            .any(|row| row.name.text == "g" && row.value.text == "1")
+    );
+    assert!(
+        state
+            .active_workspace()
+            .variables
+            .iter()
+            .any(|row| row.name.text == "c" && row.value.text == "2")
+    );
+    assert!(
+        state
+            .active_environment()
+            .unwrap()
+            .vars
+            .iter()
+            .any(|row| row.name.text == "e" && row.value.text == "3")
+    );
+    let folder = find_node(&state.active_workspace().tree, folder_id).unwrap();
+    let crate::state::TreeNode::Folder { variables, .. } = folder else {
+        panic!("folder");
+    };
+    assert!(
+        variables
+            .iter()
+            .any(|row| row.name.text == "f" && row.value.text == "4")
+    );
+}
+
+#[test]
+fn pm_send_request_calls_back_with_response() {
+    use super::http::{ScriptRequestInfo, run_pre_request_script_with};
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind helper server");
+    let addr = listener.local_addr().unwrap();
+    let handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept helper request");
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                break;
+            }
+        }
+        let body = "hello-from-helper";
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(response.as_bytes()).unwrap();
+        let _ = stream.flush();
+        let _ = Read::bytes(&mut stream);
+    });
+    let source = format!(
+        r#"
+        pm.sendRequest("http://{addr}/helper", function(err, res) {{
+            setHeader("X-Helper-Status", res.code === 200 ? "ok" : "bad");
+            setHeader("X-Helper-Body", res.text());
+        }});
+        "#
+    );
+    let (effects, _scopes, _writes) = run_pre_request_script_with(
+        &source,
+        &VariableScopes::default(),
+        &ScriptRequestInfo::default(),
+    )
+    .expect("sendRequest pre script");
+    let header = |name: &str| {
+        effects
+            .headers
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.clone())
+    };
+    assert_eq!(header("X-Helper-Status").as_deref(), Some("ok"));
+    assert_eq!(
+        header("X-Helper-Body").as_deref(),
+        Some("hello-from-helper")
+    );
+    handle.join().unwrap();
+}

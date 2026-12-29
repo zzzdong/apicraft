@@ -421,13 +421,20 @@ fn convert_request(raw: PostmanRequestRaw, name: String) -> RequestSpec {
         params,
         body_type,
         body,
+        raw_content_type: String::new(),
+        binary_file_path: None,
+        binary_content_type: String::new(),
+        graphql_variables: String::new(),
         description: description_text(description),
         tags: Vec::new(),
         auth: convert_auth(auth),
+        auth_inherit: true,
+        request_settings: crate::state::RequestSettings::default(),
         script_enabled: false,
         script: crate::state::DEFAULT_SCRIPT.to_owned(),
         tests_enabled: false,
         tests: crate::state::DEFAULT_TESTS.to_owned(),
+        examples: Vec::new(),
         response_variables: Vec::<ResponseVariableSpec>::new(),
     }
 }
@@ -504,11 +511,12 @@ pub fn import_postman_items(
         .unwrap_or_else(|| "Imported from Postman".to_owned());
     let folder_id = s.take_id();
     let children = build_tree_nodes(s, items);
-    let folder = TreeNode::Folder {
-        id: folder_id,
-        name: folder_name,
-        expanded: true,
-        children,
+    let folder = {
+        let mut folder = TreeNode::new_folder(folder_id, folder_name, true);
+        if let TreeNode::Folder { children: slot, .. } = &mut folder {
+            *slot = children;
+        }
+        folder
     };
     let _ = crate::state::tree::insert_node(&mut s.active_workspace_mut().tree, None, folder);
     folder_id
@@ -521,12 +529,13 @@ fn build_tree_nodes(s: &mut PostmanState, items: Vec<PostmanItem>) -> Vec<TreeNo
         .map(|item| {
             let id = s.take_id();
             match item {
-                PostmanItem::Folder(name, children) => TreeNode::Folder {
-                    id,
-                    name,
-                    expanded: true,
-                    children: build_tree_nodes(s, children),
-                },
+                PostmanItem::Folder(name, children) => {
+                    let mut folder = TreeNode::new_folder(id, name, true);
+                    if let TreeNode::Folder { children: slot, .. } = &mut folder {
+                        *slot = build_tree_nodes(s, children);
+                    }
+                    folder
+                }
                 PostmanItem::Request(spec) => {
                     let mut draft = RequestDraft::new(&spec.name, waker.clone());
                     draft.apply_spec(*spec, waker.clone());
@@ -712,6 +721,8 @@ fn export_request(name: &str, spec: &RequestSpec) -> serde_json::Value {
             | BodyType::Html
             | BodyType::JavaScript
             | BodyType::RawText
+            | BodyType::Graphql
+            | BodyType::Binary
             | BodyType::None => {
                 let language = match spec.body_type {
                     BodyType::Json => "json",
@@ -797,6 +808,13 @@ fn export_request(name: &str, spec: &RequestSpec) -> serde_json::Value {
                 { "key": "password", "value": spec.auth.password, "type": "string" },
             ],
         })),
+        AuthType::OAuth2 => Some(serde_json::json!({
+            "type": "bearer",
+            "bearer": [
+                { "key": "token", "value": spec.auth.oauth_access_token, "type": "string" },
+            ],
+        })),
+        AuthType::AwsSigV4 => None,
     };
     if let Some(auth) = auth {
         request.insert("auth".to_owned(), auth);

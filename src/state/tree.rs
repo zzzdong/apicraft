@@ -1,8 +1,8 @@
 //! Recursive collection tree and its traversal helpers.
 
-use rune::Waker;
+use rune::{TextEdit, Waker};
 
-use crate::state::RequestDraft;
+use crate::state::{AuthConfig, EnvVarRow, RequestDraft};
 
 /// Drag payload carried between collection tree items during drag-and-drop reordering.
 #[derive(Clone, Debug)]
@@ -22,18 +22,38 @@ pub enum DragTarget {
     Root,
 }
 
+#[allow(clippy::large_enum_variant)]
 pub enum TreeNode {
     Folder {
         id: u64,
         name: String,
         expanded: bool,
         children: Vec<TreeNode>,
+        variables: Vec<EnvVarRow>,
+        pre_script: TextEdit,
+        test_script: TextEdit,
+        auth: AuthConfig,
     },
     Request {
         id: u64,
         name: String,
         draft: Box<RequestDraft>,
     },
+}
+
+impl TreeNode {
+    pub fn new_folder(id: u64, name: impl Into<String>, expanded: bool) -> Self {
+        Self::Folder {
+            id,
+            name: name.into(),
+            expanded,
+            children: Vec::new(),
+            variables: Vec::new(),
+            pre_script: TextEdit::new(""),
+            test_script: TextEdit::new(""),
+            auth: AuthConfig::default(),
+        }
+    }
 }
 
 impl TreeNode {
@@ -96,6 +116,7 @@ pub(crate) fn find_draft_mut(nodes: &mut [TreeNode], id: u64) -> Option<&mut Req
     }
 }
 
+#[allow(clippy::result_large_err)]
 pub(crate) fn insert_node(
     nodes: &mut Vec<TreeNode>,
     parent: Option<u64>,
@@ -132,6 +153,7 @@ pub(crate) fn insert_node(
 }
 
 /// Inserts `node` immediately before the node with `target` id, at the same nesting level.
+#[allow(clippy::result_large_err)]
 pub(crate) fn insert_node_before(
     nodes: &mut Vec<TreeNode>,
     target: u64,
@@ -219,6 +241,7 @@ pub(crate) fn first_request_id(nodes: &[TreeNode]) -> Option<u64> {
     None
 }
 
+#[allow(clippy::result_large_err)]
 pub(crate) fn insert_after(
     nodes: &mut Vec<TreeNode>,
     target: u64,
@@ -251,11 +274,19 @@ pub(crate) fn clone_tree_node(
             name,
             expanded,
             children,
+            variables,
+            pre_script,
+            test_script,
+            auth,
             ..
         } => TreeNode::Folder {
             id,
             name: format!("{name} copy"),
             expanded: *expanded,
+            variables: variables.clone(),
+            pre_script: pre_script.clone(),
+            test_script: test_script.clone(),
+            auth: auth.clone(),
             children: children
                 .iter()
                 .map(|child| clone_tree_node(child, next_id, waker.clone()))

@@ -11,12 +11,9 @@ use bytes::Bytes;
 use http_body_util::Full;
 
 use crate::state::{
-    ApiKeyLocation, AuthType, BodyType, KvRow, MethodChoice, RequestTab, ResponseVariableSource,
-    ResponseView,
-    http::{
-        append_query, encode_query_component, run_pre_request_script, set_header,
-        substitute_variables,
-    },
+    ApiKeyLocation, AppSettings, AuthType, BodyType, KvRow, MethodChoice, ProxyMode, RequestTab,
+    ResponseVariableSource, ResponseView, ScriptEffects, VariableMutation, VariableScopes,
+    http::{append_query, encode_query_component, set_header, substitute_variables},
 };
 
 /// Plain-data key/value row (optionally a multipart file part).
@@ -28,6 +25,9 @@ pub struct KvPair {
     pub file_path: Option<PathBuf>,
     pub file_name: Option<String>,
     pub file_content_type: Option<String>,
+    /// Secret variables are masked in variable lists and status chips.
+    #[serde(default)]
+    pub is_secret: bool,
 }
 
 impl KvPair {
@@ -50,6 +50,39 @@ impl From<(String, String)> for KvPair {
     }
 }
 
+/// OAuth 2.0 grant type.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum OAuthGrant {
+    #[default]
+    ClientCredentials,
+    AuthorizationCode,
+}
+
+impl OAuthGrant {
+    pub const ALL: [Self; 2] = [Self::ClientCredentials, Self::AuthorizationCode];
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::ClientCredentials => "client-credentials",
+            Self::AuthorizationCode => "authorization-code",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ClientCredentials => "Client Credentials",
+            Self::AuthorizationCode => "Authorization Code (PKCE)",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Self {
+        match id {
+            "authorization-code" => Self::AuthorizationCode,
+            _ => Self::ClientCredentials,
+        }
+    }
+}
+
 /// Plain-data authentication configuration.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AuthSpec {
@@ -60,14 +93,32 @@ pub struct AuthSpec {
     pub api_key: String,
     pub api_key_value: String,
     pub api_key_location: ApiKeyLocation,
+    // AWS Signature Version 4
+    pub aws_access_key: String,
+    pub aws_secret_key: String,
+    pub aws_session_token: String,
+    pub aws_region: String,
+    pub aws_service: String,
+    // OAuth 2.0
+    pub oauth_grant: OAuthGrant,
+    pub oauth_auth_url: String,
+    pub oauth_token_url: String,
+    pub oauth_client_id: String,
+    pub oauth_client_secret: String,
+    pub oauth_scope: String,
+    pub oauth_redirect_uri: String,
+    pub oauth_access_token: String,
+    pub oauth_refresh_token: String,
+    pub oauth_expires_at: u64,
+    pub oauth_code_verifier: String,
 }
 
 impl AuthSpec {
     /// Applies authentication to the compiled headers/query pairs.
-    /// Digest auth is challenge-based and adds no header on the initial request.
+    /// Digest and AWS SigV4 are challenge/signed based and add no header here.
     pub fn apply_to(&self, headers: &mut Vec<(String, String)>, query: &mut Vec<(String, String)>) {
         match self.auth_type {
-            AuthType::None | AuthType::DigestAuth => {}
+            AuthType::None | AuthType::DigestAuth | AuthType::AwsSigV4 => {}
             AuthType::BasicAuth => {
                 if !self.username.is_empty() || !self.password.is_empty() {
                     let encoded = crate::util::base64_encode(
@@ -99,6 +150,15 @@ impl AuthSpec {
                             query.push((self.api_key.clone(), self.api_key_value.clone()));
                         }
                     }
+                }
+            }
+            AuthType::OAuth2 => {
+                if !self.oauth_access_token.is_empty() {
+                    set_header(
+                        headers,
+                        "Authorization".to_owned(),
+                        format!("Bearer {}", self.oauth_access_token),
+                    );
                 }
             }
         }
@@ -199,6 +259,56 @@ impl ResponseVariableSpec {
     }
 }
 
+/// Per-request overrides of the global network settings.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RequestSettings {
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub follow_redirects: Option<bool>,
+    #[serde(default)]
+    pub ignore_ssl_errors: Option<bool>,
+    #[serde(default)]
+    pub proxy_mode: Option<ProxyMode>,
+    #[serde(default)]
+    pub proxy_url: Option<String>,
+    #[serde(default)]
+    pub no_proxy: Option<String>,
+    #[serde(default)]
+    pub max_response_mb: Option<u64>,
+    #[serde(default)]
+    pub retries: u32,
+}
+
+impl RequestSettings {
+    /// Builds the effective settings for one request by layering overrides over app settings.
+    pub fn apply(&self, base: &AppSettings) -> AppSettings {
+        let mut settings = base.clone();
+        if let Some(timeout) = self.timeout_secs {
+            settings.request_timeout_secs = timeout.max(1);
+        }
+        if let Some(follow) = self.follow_redirects {
+            settings.follow_redirects = follow;
+        }
+        if let Some(ignore) = self.ignore_ssl_errors {
+            settings.ignore_ssl_errors = ignore;
+        }
+        if let Some(mode) = self.proxy_mode {
+            settings.proxy_mode = mode;
+        }
+        if let Some(url) = &self.proxy_url {
+            settings.proxy_url = url.clone();
+        }
+        if let Some(no_proxy) = &self.no_proxy {
+            settings.no_proxy = no_proxy.clone();
+        }
+        if let Some(max_response) = self.max_response_mb {
+            settings.max_response_mb = max_response.max(1);
+        }
+        settings
+    }
+}
+
 /// All persistable/importable/exportable parts of an editable request.
 #[derive(Clone, Debug)]
 pub struct RequestSpec {
@@ -211,13 +321,23 @@ pub struct RequestSpec {
     pub params: Vec<KvPair>,
     pub body_type: BodyType,
     pub body: String,
+    /// Overrides the default Content-Type for raw body types when non-empty.
+    pub raw_content_type: String,
+    pub binary_file_path: Option<PathBuf>,
+    pub binary_content_type: String,
+    /// JSON object text for GraphQL variables.
+    pub graphql_variables: String,
     pub description: String,
     pub tags: Vec<String>,
     pub auth: AuthSpec,
+    /// When true (default) and request auth is None, inherit folder/collection auth.
+    pub auth_inherit: bool,
+    pub request_settings: RequestSettings,
     pub script_enabled: bool,
     pub script: String,
     pub tests_enabled: bool,
     pub tests: String,
+    pub examples: Vec<crate::state::SavedExample>,
     pub response_variables: Vec<ResponseVariableSpec>,
 }
 
@@ -236,6 +356,7 @@ impl From<&KvRow> for KvPair {
             file_path: row.file_path.clone(),
             file_name: row.file_name.clone(),
             file_content_type: row.file_content_type.clone(),
+            is_secret: row.is_secret,
         }
     }
 }
@@ -249,6 +370,7 @@ impl From<KvPair> for KvRow {
             file_path: pair.file_path,
             file_name: pair.file_name,
             file_content_type: pair.file_content_type,
+            is_secret: pair.is_secret,
         }
     }
 }
@@ -407,6 +529,17 @@ fn mime_from_path(path: &std::path::Path) -> Option<String> {
 }
 
 impl RequestSpec {
+    /// Effective auth after considering folder/collection inheritance.
+    pub fn effective_auth(&self, inherited: Option<&AuthSpec>) -> AuthSpec {
+        if self.auth_inherit
+            && self.auth.auth_type == AuthType::None
+            && let Some(inherited) = inherited
+        {
+            return inherited.clone();
+        }
+        self.auth.clone()
+    }
+
     /// Whether this request carries a body with the selected method and body type.
     pub fn body_sends(&self) -> bool {
         match self.body_type {
@@ -438,6 +571,63 @@ impl RequestSpec {
         vars: &[(String, String)],
         cookie_header: Option<&str>,
     ) -> Result<ResolvedHead, CompileError> {
+        let mut scopes = VariableScopes::from_effective(vars);
+        self.resolve_with_context(&mut scopes, &[], None, cookie_header, true)
+            .map(|(head, _, _)| head)
+    }
+
+    pub fn body_content_type(&self, boundary: Option<&str>) -> Option<String> {
+        let raw_override = self.raw_content_type.trim();
+        if !raw_override.is_empty()
+            && matches!(
+                self.body_type,
+                BodyType::Json
+                    | BodyType::Xml
+                    | BodyType::Html
+                    | BodyType::JavaScript
+                    | BodyType::RawText
+                    | BodyType::Graphql
+                    | BodyType::Binary
+                    | BodyType::None
+            )
+            && self.body_sends()
+        {
+            return Some(raw_override.to_owned());
+        }
+        match self.body_type {
+            BodyType::None => self
+                .method
+                .sends_body()
+                .then(|| "text/plain; charset=utf-8".to_owned()),
+            BodyType::MultipartForm => Some(match boundary {
+                Some(boundary) => format!("multipart/form-data; boundary={boundary}"),
+                None => "multipart/form-data".to_owned(),
+            }),
+            BodyType::Binary => {
+                let explicit = self.binary_content_type.trim();
+                if !explicit.is_empty() {
+                    Some(explicit.to_owned())
+                } else if let Some(path) = &self.binary_file_path {
+                    Some(
+                        mime_from_path(path)
+                            .unwrap_or_else(|| "application/octet-stream".to_owned()),
+                    )
+                } else {
+                    Some("application/octet-stream".to_owned())
+                }
+            }
+            other => other.content_type().map(str::to_owned),
+        }
+    }
+
+    fn resolve_with_context(
+        &self,
+        scopes: &mut VariableScopes,
+        inherited_pre_scripts: &[(String, String)],
+        inherited_auth: Option<&AuthSpec>,
+        cookie_header: Option<&str>,
+        run_scripts: bool,
+    ) -> Result<(ResolvedHead, Option<ScriptEffects>, Vec<VariableMutation>), CompileError> {
         let url = self.url.trim();
         if url.is_empty() {
             return Err(CompileError::Request(
@@ -445,6 +635,45 @@ impl RequestSpec {
             ));
         }
 
+        let mut combined_effects: Option<ScriptEffects> = None;
+        let mut mutations = Vec::new();
+        if run_scripts {
+            let mut scripts: Vec<(String, String)> = inherited_pre_scripts.to_vec();
+            if self.script_enabled && !self.script.trim().is_empty() {
+                scripts.push(("Request pre-request".to_owned(), self.script.clone()));
+            }
+            for (label, source) in scripts {
+                let vars_now = scopes.merged();
+                let base_headers: Vec<(String, String)> = self
+                    .headers
+                    .iter()
+                    .filter(|pair| pair.is_named())
+                    .map(|pair| {
+                        (
+                            substitute_variables(pair.name.trim(), &vars_now),
+                            substitute_variables(pair.value.trim(), &vars_now),
+                        )
+                    })
+                    .collect();
+                let info = crate::state::http::ScriptRequestInfo {
+                    method: self.method.label().to_owned(),
+                    url: substitute_variables(url, &vars_now),
+                    headers: base_headers,
+                    body: substitute_variables(&self.body, &vars_now),
+                };
+                let (effects, updated, writes) =
+                    crate::state::http::run_pre_request_script_with(&source, scopes, &info)
+                        .map_err(|message| CompileError::Script(format!("{label}: {message}")))?;
+                *scopes = updated;
+                mutations.extend(writes);
+                let target = combined_effects.get_or_insert_with(ScriptEffects::default);
+                target.headers.extend(effects.headers);
+                target.query.extend(effects.query);
+                target.logs.extend(effects.logs);
+            }
+        }
+
+        let vars = scopes.merged();
         let mut headers: Vec<(String, String)> = self
             .headers
             .iter()
@@ -467,16 +696,11 @@ impl RequestSpec {
             }
         }
         let mut query = Vec::<(String, String)>::new();
-        let mut effects = None;
-
-        if self.script_enabled && !self.script.trim().is_empty() {
-            let script_effects =
-                run_pre_request_script(&self.script, vars).map_err(CompileError::Script)?;
-            for (name, value) in &script_effects.headers {
+        if let Some(effects) = &combined_effects {
+            for (name, value) in &effects.headers {
                 set_header(&mut headers, name.clone(), value.clone());
             }
-            query.extend(script_effects.query.iter().cloned());
-            effects = Some(script_effects);
+            query.extend(effects.query.iter().cloned());
         }
 
         for param in &self.query_params {
@@ -485,41 +709,53 @@ impl RequestSpec {
             }
         }
 
-        substitute_pairs(&mut headers, vars);
-        substitute_pairs(&mut query, vars);
-        let url = substitute_variables(url, vars);
+        substitute_pairs(&mut headers, vars.as_slice());
+        substitute_pairs(&mut query, vars.as_slice());
+        let url = substitute_variables(url, &vars);
 
-        let auth = AuthSpec {
-            auth_type: self.auth.auth_type,
-            username: substitute_variables(&self.auth.username, vars),
-            password: substitute_variables(&self.auth.password, vars),
-            token: substitute_variables(&self.auth.token, vars),
-            api_key: substitute_variables(&self.auth.api_key, vars),
-            api_key_value: substitute_variables(&self.auth.api_key_value, vars),
-            api_key_location: self.auth.api_key_location,
-        };
+        let auth = substitute_auth(&self.effective_auth(inherited_auth), &vars);
         auth.apply_to(&mut headers, &mut query);
 
-        Ok(ResolvedHead {
-            headers,
-            url: append_query(&url, &query),
-            effects,
-        })
+        Ok((
+            ResolvedHead {
+                headers,
+                url: append_query(&url, &query),
+                effects: combined_effects,
+            },
+            None,
+            mutations,
+        ))
     }
 
-    /// Like [`Self::compile`], but also returns the pre-request script effects for display.
-    pub fn compile_with_effects(
+    /// Full compilation with inherited scripts/auth and layered variable scopes.
+    pub fn compile_with_context(
         &self,
-        vars: &[(String, String)],
+        scopes: &mut VariableScopes,
+        inherited_pre_scripts: &[(String, String)],
+        inherited_auth: Option<&AuthSpec>,
         cookie_header: Option<&str>,
-    ) -> Result<(CompiledRequest, Option<crate::state::ScriptEffects>), CompileError> {
-        let head = self.resolve_headers_and_url(vars, cookie_header)?;
+    ) -> Result<
+        (
+            CompiledRequest,
+            Option<ScriptEffects>,
+            Vec<VariableMutation>,
+        ),
+        CompileError,
+    > {
+        let (head, _, mutations) = self.resolve_with_context(
+            scopes,
+            inherited_pre_scripts,
+            inherited_auth,
+            cookie_header,
+            true,
+        )?;
+        let vars = scopes.merged();
         let mut headers = head.headers;
         let url = head.url;
         let effects = head.effects;
         let sends_body = self.body_sends();
         let mut body = if sends_body {
-            substitute_variables(&self.body, vars).into_bytes()
+            substitute_variables(&self.body, &vars).into_bytes()
         } else {
             Vec::new()
         };
@@ -533,8 +769,8 @@ impl RequestSpec {
                         .iter()
                         .filter(|p| p.is_named())
                         .map(|p| {
-                            let name = substitute_variables(p.name.trim(), vars);
-                            let value = substitute_variables(&p.value, vars);
+                            let name = substitute_variables(p.name.trim(), &vars);
+                            let value = substitute_variables(&p.value, &vars);
                             format!(
                                 "{}={}",
                                 encode_query_component(&name),
@@ -550,19 +786,49 @@ impl RequestSpec {
                         .params
                         .iter()
                         .map(|p| KvPair {
-                            name: substitute_variables(p.name.trim(), vars),
-                            value: substitute_variables(&p.value, vars),
+                            name: substitute_variables(p.name.trim(), &vars),
+                            value: substitute_variables(&p.value, &vars),
                             is_file: p.is_file,
                             file_path: p.file_path.clone(),
                             file_name: p
                                 .file_name
                                 .as_deref()
-                                .map(|s| substitute_variables(s, vars)),
+                                .map(|s| substitute_variables(s, &vars)),
                             file_content_type: p.file_content_type.clone(),
+                            is_secret: p.is_secret,
                         })
                         .collect::<Vec<_>>();
                     body =
                         encode_multipart_form(&params, boundary).map_err(CompileError::Request)?;
+                }
+                BodyType::Graphql => {
+                    let query = substitute_variables(&self.body, &vars);
+                    let variables_text = substitute_variables(&self.graphql_variables, &vars);
+                    let variables: serde_json::Value = if variables_text.trim().is_empty() {
+                        serde_json::json!({})
+                    } else {
+                        serde_json::from_str(&variables_text).map_err(|err| {
+                            CompileError::Request(format!("Invalid GraphQL variables JSON: {err}"))
+                        })?
+                    };
+                    body = serde_json::to_vec(&serde_json::json!({
+                        "query": query,
+                        "variables": variables,
+                    }))
+                    .unwrap_or_default();
+                }
+                BodyType::Binary => {
+                    let Some(path) = &self.binary_file_path else {
+                        return Err(CompileError::Request(
+                            "No file selected for the binary request body.".to_owned(),
+                        ));
+                    };
+                    body = std::fs::read(path).map_err(|err| {
+                        CompileError::Request(format!(
+                            "Could not read binary body file '{}': {err}",
+                            path.display()
+                        ))
+                    })?;
                 }
                 BodyType::Json
                 | BodyType::Xml
@@ -577,29 +843,23 @@ impl RequestSpec {
             && !headers
                 .iter()
                 .any(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+            && let Some(content_type) = self.body_content_type(boundary.as_deref())
         {
-            if let Some(ct) = self.body_type.content_type() {
-                let ct = match (&self.body_type, &boundary) {
-                    (BodyType::MultipartForm, Some(boundary)) => {
-                        format!("{ct}; boundary={boundary}")
-                    }
-                    _ => ct.to_owned(),
-                };
-                headers.push(("Content-Type".to_owned(), ct));
-            } else if self.method.sends_body() {
-                headers.push((
-                    "Content-Type".to_owned(),
-                    "text/plain; charset=utf-8".to_owned(),
-                ));
-            }
+            headers.push(("Content-Type".to_owned(), content_type));
+        }
+
+        let effective_auth = substitute_auth(&self.effective_auth(inherited_auth), &vars);
+        if effective_auth.auth_type == AuthType::AwsSigV4 {
+            let method = self.method.http();
+            crate::state::auth::sign_aws_sigv4(&mut headers, &method, &url, &body, &effective_auth)
+                .map_err(CompileError::Request)?;
         }
 
         let mut strip_on_redirect = Vec::new();
-        if self.auth.auth_type == AuthType::ApiKey
-            && self.auth.api_key_location == ApiKeyLocation::Header
+        if effective_auth.auth_type == AuthType::ApiKey
+            && effective_auth.api_key_location == ApiKeyLocation::Header
         {
-            let name = substitute_variables(&self.auth.api_key, vars);
-            let name = name.trim();
+            let name = effective_auth.api_key.trim();
             if !name.is_empty()
                 && headers
                     .iter()
@@ -618,7 +878,48 @@ impl RequestSpec {
                 strip_on_redirect,
             },
             effects,
+            mutations,
         ))
+    }
+
+    /// Like [`Self::compile`], but also returns the pre-request script effects for display.
+    pub fn compile_with_effects(
+        &self,
+        vars: &[(String, String)],
+        cookie_header: Option<&str>,
+    ) -> Result<(CompiledRequest, Option<ScriptEffects>), CompileError> {
+        let mut scopes = VariableScopes::from_effective(vars);
+        let (request, effects, _) =
+            self.compile_with_context(&mut scopes, &[], None, cookie_header)?;
+        Ok((request, effects))
+    }
+}
+
+fn substitute_auth(auth: &AuthSpec, vars: &[(String, String)]) -> AuthSpec {
+    AuthSpec {
+        auth_type: auth.auth_type,
+        username: substitute_variables(&auth.username, vars),
+        password: substitute_variables(&auth.password, vars),
+        token: substitute_variables(&auth.token, vars),
+        api_key: substitute_variables(&auth.api_key, vars),
+        api_key_value: substitute_variables(&auth.api_key_value, vars),
+        api_key_location: auth.api_key_location,
+        aws_access_key: substitute_variables(&auth.aws_access_key, vars),
+        aws_secret_key: substitute_variables(&auth.aws_secret_key, vars),
+        aws_session_token: substitute_variables(&auth.aws_session_token, vars),
+        aws_region: substitute_variables(&auth.aws_region, vars),
+        aws_service: substitute_variables(&auth.aws_service, vars),
+        oauth_grant: auth.oauth_grant,
+        oauth_auth_url: substitute_variables(&auth.oauth_auth_url, vars),
+        oauth_token_url: substitute_variables(&auth.oauth_token_url, vars),
+        oauth_client_id: substitute_variables(&auth.oauth_client_id, vars),
+        oauth_client_secret: substitute_variables(&auth.oauth_client_secret, vars),
+        oauth_scope: substitute_variables(&auth.oauth_scope, vars),
+        oauth_redirect_uri: substitute_variables(&auth.oauth_redirect_uri, vars),
+        oauth_access_token: substitute_variables(&auth.oauth_access_token, vars),
+        oauth_refresh_token: substitute_variables(&auth.oauth_refresh_token, vars),
+        oauth_expires_at: auth.oauth_expires_at,
+        oauth_code_verifier: substitute_variables(&auth.oauth_code_verifier, vars),
     }
 }
 
@@ -679,6 +980,7 @@ mod tests {
             file_path: Some(file_path),
             file_name: Some("name\r\nX-Evil: 1".to_owned()),
             file_content_type: Some("text/plain\r\nX-Bad: 2".to_owned()),
+            is_secret: false,
         }];
         let body = encode_multipart_form(&params, "boundary").expect("encode multipart");
         let text = String::from_utf8_lossy(&body);
@@ -740,5 +1042,113 @@ mod tests {
             .compile(&[], None)
             .expect_err("missing upload");
         assert!(err.message().contains("Could not read upload file"));
+    }
+
+    #[test]
+    fn graphql_binary_and_custom_content_type_compile() {
+        let mut draft = RequestDraft::new("gql", None);
+        draft.method = MethodChoice::Post;
+        draft.url = TextEdit::new("https://api.test/graphql");
+        draft.body_type = BodyType::Graphql;
+        draft.body = TextEdit::new("query Ping { ping }");
+        draft.graphql_variables = TextEdit::new(r#"{"id":7}"#);
+        let compiled = draft.to_spec().compile(&[], None).expect("graphql compile");
+        let kind = compiled
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+            .map(|(_, value)| value.clone());
+        assert_eq!(kind.as_deref(), Some("application/json"));
+        let body: serde_json::Value = serde_json::from_slice(&compiled.body).unwrap();
+        assert_eq!(body["query"], "query Ping { ping }");
+        assert_eq!(body["variables"]["id"], 7);
+
+        let dir = std::env::temp_dir().join(format!("apicraft-spec-binary-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("raw.bin");
+        std::fs::write(&file, [0u8, 1, 2, 255]).unwrap();
+        let mut binary = RequestDraft::new("bin", None);
+        binary.method = MethodChoice::Post;
+        binary.url = TextEdit::new("https://api.test/upload");
+        binary.body_type = BodyType::Binary;
+        binary.binary_file_path = Some(file);
+        binary.binary_content_type = TextEdit::new("application/octet-stream");
+        let compiled = binary.to_spec().compile(&[], None).expect("binary compile");
+        assert_eq!(compiled.body, vec![0u8, 1, 2, 255]);
+        assert!(compiled.headers.iter().any(
+            |(n, v)| n.eq_ignore_ascii_case("content-type") && v == "application/octet-stream"
+        ));
+
+        let mut raw = RequestDraft::new("yaml", None);
+        raw.method = MethodChoice::Post;
+        raw.url = TextEdit::new("https://api.test/yaml");
+        raw.body_type = BodyType::RawText;
+        raw.body = TextEdit::new("a: 1");
+        raw.raw_content_type = TextEdit::new("application/yaml");
+        let compiled = raw.to_spec().compile(&[], None).expect("raw compile");
+        assert!(
+            compiled
+                .headers
+                .iter()
+                .any(|(n, v)| n.eq_ignore_ascii_case("content-type") && v == "application/yaml")
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn request_settings_layer_over_global_settings() {
+        let base = AppSettings {
+            request_timeout_secs: 60,
+            follow_redirects: true,
+            ignore_ssl_errors: false,
+            proxy_mode: ProxyMode::FromEnv,
+            proxy_url: String::new(),
+            no_proxy: String::new(),
+            max_response_mb: 512,
+            ..AppSettings::default()
+        };
+        let overrides = RequestSettings {
+            timeout_secs: Some(5),
+            follow_redirects: Some(false),
+            ignore_ssl_errors: Some(true),
+            proxy_mode: Some(ProxyMode::Custom),
+            proxy_url: Some("http://127.0.0.1:8888".into()),
+            no_proxy: Some("localhost".into()),
+            max_response_mb: Some(16),
+            retries: 2,
+        };
+        let applied = overrides.apply(&base);
+        assert_eq!(applied.request_timeout_secs, 5);
+        assert!(!applied.follow_redirects);
+        assert!(applied.ignore_ssl_errors);
+        assert_eq!(applied.proxy_mode, ProxyMode::Custom);
+        assert_eq!(applied.proxy_url, "http://127.0.0.1:8888");
+        assert_eq!(applied.no_proxy, "localhost");
+        assert_eq!(applied.max_response_mb, 16);
+        assert_eq!(overrides.retries, 2);
+    }
+
+    #[test]
+    fn digest_sha256_challenge_uses_sha256_response() {
+        let headers = vec![(
+            "WWW-Authenticate".to_owned(),
+            "Digest realm=\"r\", nonce=\"n\", qop=\"auth\", algorithm=SHA-256".to_owned(),
+        )];
+        let auth = crate::state::draft::build_digest_authorization(
+            &headers,
+            &http::Method::GET,
+            "https://api.test/secure",
+            "alice",
+            "secret",
+        )
+        .expect("digest header");
+        assert!(auth.contains("algorithm=SHA-256"), "{auth}");
+        let response = auth
+            .split("response=\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .expect("response hash");
+        assert_eq!(response.len(), 64, "SHA-256 hex digest length: {response}");
+        assert!(response.chars().all(|ch| ch.is_ascii_hexdigit()));
     }
 }

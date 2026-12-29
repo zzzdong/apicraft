@@ -105,6 +105,8 @@ fn csharp_content_expr(
         | BodyType::Html
         | BodyType::JavaScript
         | BodyType::RawText
+        | BodyType::Graphql
+        | BodyType::Binary
         | BodyType::None => {
             let body = cs_escape(&substitute_variables(&spec.body, vars));
             let media_type = match spec.body_type {

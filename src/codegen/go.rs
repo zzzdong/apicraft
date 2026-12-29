@@ -25,6 +25,8 @@ pub(super) fn generate_go(spec: &RequestSpec, vars: &[(String, String)]) -> Stri
                 | BodyType::Html
                 | BodyType::JavaScript
                 | BodyType::RawText
+                | BodyType::Graphql
+                | BodyType::Binary
                 | BodyType::None
         );
     let mut imports = vec!["\"fmt\"", "\"io\"", "\"net/http\""];
@@ -74,6 +76,8 @@ pub(super) fn generate_go(spec: &RequestSpec, vars: &[(String, String)]) -> Stri
             | BodyType::Html
             | BodyType::JavaScript
             | BodyType::RawText
+            | BodyType::Graphql
+            | BodyType::Binary
             | BodyType::None => {
                 let body = go_escape(&substitute_variables(&spec.body, vars));
                 lines.push(format!("    bodyReader := strings.NewReader(\"{body}\")"));

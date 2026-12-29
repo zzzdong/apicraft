@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use anomaly_rune_ui::{Callout, EmptyState, Paint, SurfaceLevel, Tone, surface};
 use rune::{Color, El, FileDialogOptions, ScrollSpec, Tx, col, el, row, text};
-use rune_kit::{CodeView, IconButtonVariant};
+use rune_kit::{CodeView, IconButtonVariant, TextInput};
 use rune_theme_opencode::icons;
 use serde_json::Value;
 
@@ -673,16 +673,337 @@ fn code_viewport(body: &str, format: BodyFormat, p: Paint) -> El {
         .min_h(0.0)
 }
 
+fn is_image_response(response: &ResponseView) -> bool {
+    response_content_type(response).is_some_and(|content_type| {
+        content_type.starts_with("image/") && !content_type.contains("svg")
+    })
+}
+
+fn is_binary_response(response: &ResponseView, bytes: &[u8]) -> bool {
+    if let Some(content_type) = response_content_type(response) {
+        let text_like = content_type.starts_with("text/")
+            || content_type.contains("json")
+            || content_type.contains("xml")
+            || content_type.contains("javascript")
+            || content_type.contains("html")
+            || content_type.contains("x-www-form-urlencoded")
+            || content_type.contains("graphql");
+        if !text_like {
+            return true;
+        }
+    }
+    bytes.iter().take(1024).any(|byte| *byte == 0)
+}
+
+fn hex_dump(bytes: &[u8], max: usize) -> String {
+    let shown = bytes.len().min(max);
+    let mut out = String::new();
+    let mut offset = 0;
+    while offset < shown {
+        let end = (offset + 16).min(shown);
+        out.push_str(&format!("{offset:08x}  "));
+        for index in 0..16 {
+            if offset + index < end {
+                out.push_str(&format!("{:02x} ", bytes[offset + index]));
+            } else {
+                out.push_str("   ");
+            }
+            if index == 7 {
+                out.push(' ');
+            }
+        }
+        out.push(' ');
+        for &byte in &bytes[offset..end] {
+            let ch = if (0x20..0x7f).contains(&byte) {
+                byte as char
+            } else {
+                '.'
+            };
+            out.push(ch);
+        }
+        out.push('\n');
+        offset = end;
+    }
+    if bytes.len() > shown {
+        out.push_str(&format!(
+            "\n… {} more bytes not shown (size={})",
+            bytes.len() - shown,
+            bytes.len()
+        ));
+    }
+    out
+}
+
+fn search_body(body: &str, query: &str) -> (String, usize) {
+    if query.is_empty() {
+        return (body.to_owned(), 0);
+    }
+    let lower_query = query.to_lowercase();
+    let total = body.to_lowercase().matches(&lower_query).count();
+    let lines: Vec<String> = body
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| line.to_lowercase().contains(&lower_query))
+        .map(|(index, line)| format!("{}: {}", index + 1, line))
+        .collect();
+    if lines.is_empty() {
+        (String::new(), total)
+    } else {
+        (lines.join("\n"), total)
+    }
+}
+
+fn diff_lines(old: &str, new: &str) -> String {
+    let old_lines: Vec<&str> = old.lines().collect();
+    let new_lines: Vec<&str> = new.lines().collect();
+    if old_lines.len() > 400 || new_lines.len() > 400 {
+        let mut out = String::new();
+        let max = old_lines.len().max(new_lines.len());
+        for index in 0..max {
+            match (old_lines.get(index), new_lines.get(index)) {
+                (Some(a), Some(b)) if a == b => out.push_str(&format!("  {a}\n")),
+                (Some(a), Some(b)) => out.push_str(&format!("- {a}\n+ {b}\n")),
+                (Some(a), None) => out.push_str(&format!("- {a}\n")),
+                (None, Some(b)) => out.push_str(&format!("+ {b}\n")),
+                _ => {}
+            }
+        }
+        return out.trim_end_matches('\n').to_owned();
+    }
+    let n = old_lines.len();
+    let m = new_lines.len();
+    let mut lcs = vec![vec![0u32; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            lcs[i][j] = if old_lines[i] == new_lines[j] {
+                lcs[i + 1][j + 1] + 1
+            } else {
+                lcs[i + 1][j].max(lcs[i][j + 1])
+            };
+        }
+    }
+    let mut out = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    while i < n && j < m {
+        if old_lines[i] == new_lines[j] {
+            out.push(format!("  {}", old_lines[i]));
+            i += 1;
+            j += 1;
+        } else if lcs[i + 1][j] >= lcs[i][j + 1] {
+            out.push(format!("- {}", old_lines[i]));
+            i += 1;
+        } else {
+            out.push(format!("+ {}", new_lines[j]));
+            j += 1;
+        }
+    }
+    while i < n {
+        out.push(format!("- {}", old_lines[i]));
+        i += 1;
+    }
+    while j < m {
+        out.push(format!("+ {}", new_lines[j]));
+        j += 1;
+    }
+    if out.is_empty() && old == new {
+        "(no differences)".to_owned()
+    } else {
+        out.join("\n")
+    }
+}
+
+fn image_preview(response: &ResponseView, p: Paint) -> El {
+    let bytes = response.display_bytes(16 * 1024 * 1024);
+    match image::load_from_memory(&bytes) {
+        Ok(decoded) => {
+            let rgba = decoded.to_rgba8();
+            let (width, height) = rgba.dimensions();
+            let pixels = rune::Pixels::from_rgba(width, height, rgba.into_raw());
+            col()
+                .key("response-image-panel")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .gap(6.0)
+                .px(12.0)
+                .py(8.0)
+                .child(
+                    text(format!(
+                        "Image {} × {} ({} bytes)",
+                        width,
+                        height,
+                        bytes.len()
+                    ))
+                    .key("response-image-meta")
+                    .font(p.meta())
+                    .color(p.muted()),
+                )
+                .child(
+                    col()
+                        .key("response-image-viewport")
+                        .w_full()
+                        .grow(1.0)
+                        .min_h(0.0)
+                        .scroll(ScrollSpec {
+                            stick_bottom: false,
+                        })
+                        .child(el().key("response-image").w_full().h(240.0).pixels(&pixels)),
+                )
+        }
+        Err(error) => col()
+            .key("response-image-error")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .px(12.0)
+            .py(8.0)
+            .child(
+                text(format!("Could not decode image preview: {error}"))
+                    .key("response-image-error-text")
+                    .font(p.description())
+                    .color(p.tone(Tone::Warning)),
+            ),
+    }
+}
+
+fn examples_panel(examples: &[crate::state::SavedExample], p: Paint) -> El {
+    if examples.is_empty() {
+        return col()
+            .key("examples-empty")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .items_center()
+            .justify_center()
+            .child(
+                text("No saved examples yet. Use the save example button in the response toolbar.")
+                    .key("examples-empty-text")
+                    .font(p.description())
+                    .color(p.muted()),
+            );
+    }
+    let rows: Vec<El> = examples
+        .iter()
+        .enumerate()
+        .map(|(index, example)| {
+            let preview = truncate_preview(&example.body, 240);
+            let delete = crate::ui::icon_btn(
+                &rune_theme_opencode::icons::TRASH,
+                "Delete saved example",
+                IconButtonVariant::GhostDanger,
+            )
+            .on_press(move |s: &mut PostmanState, tx: &mut Tx| {
+                if let Some(draft) = s.active_draft_mut()
+                    && index < draft.saved_examples.len()
+                {
+                    draft.saved_examples.remove(index);
+                }
+                tx.instant();
+            })
+            .build(p.k)
+            .key(format!("example-delete-{index}"));
+            row()
+                .key(format!("example-row-{index}"))
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .px(12.0)
+                .py(6.0)
+                .child(
+                    col()
+                        .key(format!("example-details-{index}"))
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text(format!(
+                                "{} · {} {} · {} bytes",
+                                example.name,
+                                example.status,
+                                example.reason,
+                                example.body.len()
+                            ))
+                            .key(format!("example-meta-{index}"))
+                            .font(p.row_title())
+                            .color(p.text()),
+                        )
+                        .child(
+                            text(preview)
+                                .key(format!("example-preview-{index}"))
+                                .font(p.description())
+                                .color(p.muted())
+                                .wrap_anywhere(),
+                        ),
+                )
+                .child(delete)
+        })
+        .collect();
+    col()
+        .key("response-examples")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(col().key("examples-list").w_full().children(rows))
+}
+
+fn truncate_preview(text: &str, max: usize) -> String {
+    if text.chars().count() > max {
+        let head: String = text.chars().take(max).collect();
+        format!("{head}…")
+    } else {
+        text.to_owned()
+    }
+}
+
+fn compare_panel(previous: Option<&ResponseView>, current: &ResponseView, p: Paint) -> El {
+    let Some(previous) = previous else {
+        return col()
+            .key("response-compare-empty")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .items_center()
+            .justify_center()
+            .child(
+                text(
+                    "No previous response to compare. Send the request again to compare responses.",
+                )
+                .key("response-compare-empty-text")
+                .font(p.description())
+                .color(p.muted()),
+            );
+    };
+    let diff = diff_lines(&previous.body, &current.body);
+    col()
+        .key("response-compare")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(code_viewport(&diff, BodyFormat::Text, p))
+}
+
+fn active_tab_is_raw(tab: ResponseTab) -> bool {
+    matches!(tab, ResponseTab::Raw)
+}
+
 /// Text copied by the single response toolbar button: whatever the active tab displays.
 fn active_tab_copy_text(
     tab: ResponseTab,
     response: &ResponseView,
     raw_body: &str,
     formatted_body: &str,
+    previous: Option<&ResponseView>,
 ) -> String {
     match tab {
         ResponseTab::Formatted => formatted_body.to_owned(),
         ResponseTab::Raw => raw_body.to_owned(),
+        ResponseTab::Compare => match previous {
+            Some(previous) => diff_lines(&previous.body, &response.body),
+            None => String::new(),
+        },
         ResponseTab::Headers => response
             .headers
             .iter()
@@ -701,6 +1022,7 @@ fn active_tab_copy_text(
             })
             .collect::<Vec<_>>()
             .join("\n"),
+        ResponseTab::Examples => String::new(),
     }
 }
 
@@ -782,6 +1104,26 @@ pub(crate) fn response_panel(s: &PostmanState, p: Paint, _layer: &mut Vec<El>) -
         let raw_body = draft.response_body.text.clone();
         let format = detect_body_format(response, &raw_body);
         let formatted_body = format_body(&raw_body, format, s.response_pretty);
+        let previous = draft.previous_response.as_ref();
+        let search_query = s.response_search.text.trim();
+        let raw_bytes = response.display_bytes(2 * 1024 * 1024);
+        let image_response = is_image_response(response);
+        let binary_response = !image_response && is_binary_response(response, &raw_bytes);
+        let (filtered_raw, raw_matches) = if search_query.is_empty() {
+            (raw_body.clone(), 0)
+        } else {
+            search_body(&raw_body, search_query)
+        };
+        let (filtered_formatted, formatted_matches) = if search_query.is_empty() {
+            (formatted_body.clone(), 0)
+        } else {
+            search_body(&formatted_body, search_query)
+        };
+        let search_matches = if active_tab_is_raw(s.response_body_view) {
+            raw_matches
+        } else {
+            formatted_matches
+        };
 
         let active_tab = s.response_body_view;
         let tabs = row()
@@ -806,6 +1148,14 @@ pub(crate) fn response_panel(s: &PostmanState, p: Paint, _layer: &mut Vec<El>) -
                 |s: &mut PostmanState| s.response_body_view = ResponseTab::Raw,
             ))
             .child(response_tab(
+                "response-tab-compare",
+                "Compare",
+                active_tab == ResponseTab::Compare,
+                None,
+                p,
+                |s: &mut PostmanState| s.response_body_view = ResponseTab::Compare,
+            ))
+            .child(response_tab(
                 "response-tab-headers",
                 "Headers",
                 active_tab == ResponseTab::Headers,
@@ -820,11 +1170,21 @@ pub(crate) fn response_panel(s: &PostmanState, p: Paint, _layer: &mut Vec<El>) -
                 Some(response.test_results.len()),
                 p,
                 |s: &mut PostmanState| s.response_body_view = ResponseTab::Tests,
+            ))
+            .child(response_tab(
+                "response-tab-examples",
+                "Examples",
+                active_tab == ResponseTab::Examples,
+                Some(draft.saved_examples.len()),
+                p,
+                |s: &mut PostmanState| s.response_body_view = ResponseTab::Examples,
             ));
 
         let section_title = match active_tab {
             ResponseTab::Headers => "Response Headers",
             ResponseTab::Tests => "Test Results",
+            ResponseTab::Examples => "Saved Examples",
+            ResponseTab::Compare => "Response Comparison",
             ResponseTab::Formatted | ResponseTab::Raw => "Response Body",
         };
         let mut toolbar: Vec<El> = Vec::new();
@@ -847,9 +1207,41 @@ pub(crate) fn response_panel(s: &PostmanState, p: Paint, _layer: &mut Vec<El>) -
             ResponseTab::Raw => "Copy raw body".to_owned(),
             ResponseTab::Headers => "Copy response headers".to_owned(),
             ResponseTab::Tests => "Copy test results".to_owned(),
+            ResponseTab::Compare => "Copy response diff".to_owned(),
+            ResponseTab::Examples => "Copy saved example summary".to_owned(),
             ResponseTab::Formatted => format!("Copy {} body", format.label()),
         };
-        let copy_text = active_tab_copy_text(active_tab, response, &raw_body, &formatted_body);
+        let copy_text = active_tab_copy_text(
+            active_tab,
+            response,
+            &filtered_raw,
+            &filtered_formatted,
+            previous,
+        );
+        let example_template = crate::state::SavedExample {
+            name: format!("Example {}", draft.saved_examples.len() + 1),
+            status: response.status,
+            reason: response.reason.clone(),
+            headers: response.headers.clone(),
+            body: response.body.clone(),
+        };
+        toolbar.push(
+            icon_btn(
+                &icons::FILE_DOCUMENT,
+                "Save response example",
+                IconButtonVariant::GhostMuted,
+            )
+            .on_press(move |s: &mut PostmanState, tx: &mut Tx| {
+                if let Some(draft) = s.active_draft_mut() {
+                    let mut example = example_template.clone();
+                    example.name = format!("Example {}", draft.saved_examples.len() + 1);
+                    draft.saved_examples.push(example);
+                }
+                tx.instant();
+            })
+            .build(p.k)
+            .key("save-example"),
+        );
         toolbar.push(
             icon_btn(
                 &icons::OUTLINE_COPY,
@@ -881,6 +1273,30 @@ pub(crate) fn response_panel(s: &PostmanState, p: Paint, _layer: &mut Vec<El>) -
                 .key("save-response"),
             );
         }
+        let search_elements: Vec<El> = if matches!(
+            active_tab,
+            ResponseTab::Formatted | ResponseTab::Raw | ResponseTab::Compare
+        ) {
+            let input = TextInput::new(&s.response_search)
+                .placeholder("Search response")
+                .label("Search response")
+                .width(Some(180.0))
+                .on_edit(|s: &mut PostmanState| &mut s.response_search)
+                .build(p.k)
+                .key("response-search");
+            let mut elements = vec![input];
+            if !search_query.is_empty() {
+                elements.push(
+                    text(format!("{search_matches} matches"))
+                        .key("response-search-count")
+                        .font(p.meta())
+                        .color(p.muted()),
+                );
+            }
+            elements
+        } else {
+            Vec::new()
+        };
         let subheader = row()
             .key("response-subheader")
             .w_full()
@@ -894,13 +1310,30 @@ pub(crate) fn response_panel(s: &PostmanState, p: Paint, _layer: &mut Vec<El>) -
                     .color(p.muted())
                     .grow(1.0),
             )
+            .children(search_elements)
             .children(toolbar);
 
         let body: El = match active_tab {
             ResponseTab::Headers => response_headers_panel(response, p),
             ResponseTab::Tests => test_results_panel(response, p),
-            ResponseTab::Raw => code_viewport(&raw_body, BodyFormat::Text, p),
-            ResponseTab::Formatted => code_viewport(&formatted_body, format, p),
+            ResponseTab::Examples => examples_panel(&draft.saved_examples, p),
+            ResponseTab::Compare => compare_panel(previous, response, p),
+            ResponseTab::Raw => {
+                if binary_response && search_query.is_empty() {
+                    code_viewport(&hex_dump(&raw_bytes, 8192), BodyFormat::Text, p)
+                } else {
+                    code_viewport(&filtered_raw, BodyFormat::Text, p)
+                }
+            }
+            ResponseTab::Formatted => {
+                if image_response && search_query.is_empty() {
+                    image_preview(response, p)
+                } else if binary_response && search_query.is_empty() {
+                    code_viewport(&hex_dump(&raw_bytes, 8192), BodyFormat::Text, p)
+                } else {
+                    code_viewport(&filtered_formatted, format, p)
+                }
+            }
         };
         let mut content = col()
             .key("response")
@@ -973,6 +1406,7 @@ mod tests {
             status: 200,
             reason: "OK".to_owned(),
             body: body.to_owned(),
+            raw_body: Vec::new(),
             bytes_received: body.len() as u64,
             body_file: None,
             headers: vec![("content-type".to_owned(), content_type.to_owned())],
@@ -1058,6 +1492,7 @@ mod tests {
             status: 200,
             reason: "OK".to_owned(),
             body: "{\"a\":1}".to_owned(),
+            raw_body: Vec::new(),
             bytes_received: 7,
             body_file: None,
             headers: vec![("content-type".to_owned(), "application/json".to_owned())],
@@ -1072,20 +1507,48 @@ mod tests {
         let raw = "{\"a\":1}";
         let pretty = "{\n  \"a\": 1\n}";
         assert_eq!(
-            active_tab_copy_text(ResponseTab::Formatted, &response, raw, pretty),
+            active_tab_copy_text(ResponseTab::Formatted, &response, raw, pretty, None),
             pretty
         );
         assert_eq!(
-            active_tab_copy_text(ResponseTab::Raw, &response, raw, pretty),
+            active_tab_copy_text(ResponseTab::Raw, &response, raw, pretty, None),
             raw
         );
         assert_eq!(
-            active_tab_copy_text(ResponseTab::Headers, &response, raw, pretty),
+            active_tab_copy_text(ResponseTab::Headers, &response, raw, pretty, None),
             "content-type: application/json"
         );
         assert_eq!(
-            active_tab_copy_text(ResponseTab::Tests, &response, raw, pretty),
+            active_tab_copy_text(ResponseTab::Tests, &response, raw, pretty, None),
             "✓ Status is 200"
         );
+    }
+
+    #[test]
+    fn hex_dump_formats_offsets_ascii_and_truncates() {
+        let dump = hex_dump(b"AB\0C", 64);
+        assert!(dump.contains("00000000"), "{dump}");
+        assert!(dump.contains("41 42 00 43"), "{dump}");
+        assert!(dump.contains("AB.C"), "{dump}");
+        let truncated = hex_dump(&[1, 2, 3, 4, 5], 2);
+        assert!(truncated.contains("3 more bytes not shown"), "{truncated}");
+    }
+
+    #[test]
+    fn search_body_filters_matching_lines_and_counts_matches() {
+        let body = "alpha\nBeta alpha\ngamma";
+        let (filtered, count) = search_body(body, "alpha");
+        assert_eq!(count, 2);
+        assert_eq!(filtered, "1: alpha\n2: Beta alpha");
+        let (filtered, count) = search_body(body, "missing");
+        assert_eq!(count, 0);
+        assert!(filtered.is_empty());
+    }
+
+    #[test]
+    fn diff_lines_marks_removed_and_added_lines() {
+        let diff = diff_lines("a\nb\nc", "a\nx\nc");
+        assert_eq!(diff, "  a\n- b\n+ x\n  c");
+        assert_eq!(diff_lines("same", "same"), "  same");
     }
 }

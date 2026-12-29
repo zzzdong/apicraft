@@ -765,19 +765,21 @@ pub fn import_openapi_parsed(s: &mut PostmanState, parsed: ParsedOpenApi) -> u64
             .into_iter()
             .map(|request| request_node(s, request, &waker))
             .collect::<Vec<_>>();
-        children.push(TreeNode::Folder {
-            id: group_id,
-            name: tag,
-            expanded: true,
-            children: group_children,
+        children.push({
+            let mut folder = TreeNode::new_folder(group_id, tag, true);
+            if let TreeNode::Folder { children: slot, .. } = &mut folder {
+                *slot = group_children;
+            }
+            folder
         });
     }
 
-    let folder = TreeNode::Folder {
-        id: folder_id,
-        name: folder_name,
-        expanded: true,
-        children,
+    let folder = {
+        let mut folder = TreeNode::new_folder(folder_id, folder_name, true);
+        if let TreeNode::Folder { children: slot, .. } = &mut folder {
+            *slot = children;
+        }
+        folder
     };
     let _ = crate::state::tree::insert_node(&mut s.active_workspace_mut().tree, None, folder);
 

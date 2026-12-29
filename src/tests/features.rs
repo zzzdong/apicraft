@@ -755,6 +755,7 @@ fn in_memory_response_offers_save_action() {
             status: 200,
             reason: "OK".to_owned(),
             body: "hello".to_owned(),
+            raw_body: Vec::new(),
             bytes_received: 5,
             body_file: None,
             headers: vec![("content-type".to_owned(), "text/plain".to_owned())],
@@ -804,4 +805,87 @@ fn xml_and_javascript_bodies_send_matching_content_types() {
         Some("application/javascript")
     );
     assert_eq!(captured[1].body, "console.log(1);");
+}
+
+#[test]
+fn inherited_scripts_variables_and_auth_apply_to_requests() {
+    use crate::state::{AuthType, TreeNode};
+    let server = TestServer::start(1);
+    let base = server.url("");
+    let mut rt = runtime();
+    rt.update(|s, _| {
+        let ws = s.active_workspace_mut();
+        ws.environments[0].vars[0].value = TextEdit::new(base.clone());
+        ws.pre_script = TextEdit::new(
+            "setHeader(\"X-Collection\", \"1\");\npm.collectionVariables.set(\"col_var\", \"c1\");",
+        );
+        ws.test_script = TextEdit::new("");
+        ws.auth.auth_type = AuthType::BearerToken;
+        ws.auth.token = TextEdit::new("collection-token");
+        if let TreeNode::Folder {
+            children,
+            variables,
+            pre_script,
+            test_script,
+            auth,
+            ..
+        } = &mut ws.tree[0]
+        {
+            variables.push(crate::state::EnvVarRow::new("folder_var", "from-folder"));
+            *pre_script = TextEdit::new("setHeader(\"X-Folder\", \"1\");");
+            *test_script = TextEdit::new(
+                "pm.test(\"folder assertion\", function() { pm.expect(pm.response.code).to.equal(200); });",
+            );
+            auth.auth_type = AuthType::BearerToken;
+            auth.token = TextEdit::new("folder-token");
+            if let Some(TreeNode::Request { draft, .. }) = children.first_mut() {
+                draft.url = TextEdit::new("{{base_url}}/{{folder_var}}?x={{col_var}}");
+                draft.auth.auth_type = AuthType::None;
+                draft.auth_inherit = true;
+            }
+        }
+    });
+    rt.click("send");
+    wait_for_reply(&mut rt);
+    let response = rt
+        .state
+        .active_draft()
+        .unwrap()
+        .response
+        .clone()
+        .expect("response");
+    assert_eq!(response.status, 200);
+    assert!(
+        response
+            .test_results
+            .iter()
+            .any(|test| test.name == "folder assertion" && test.passed),
+        "folder test script ran: {:?}",
+        response.test_results
+    );
+    assert!(
+        rt.state
+            .active_workspace()
+            .variables
+            .iter()
+            .any(|row| row.name.text == "col_var" && row.value.text == "c1"),
+        "script collection variable write persisted"
+    );
+    let captured = server.join();
+    let request = &captured[0];
+    assert!(
+        request.request_line.contains("/from-folder?x=c1"),
+        "inherited + script variables substituted: {}",
+        request.request_line
+    );
+    assert_eq!(
+        header(&request.headers, "x-collection").as_deref(),
+        Some("1")
+    );
+    assert_eq!(header(&request.headers, "x-folder").as_deref(), Some("1"));
+    assert_eq!(
+        header(&request.headers, "authorization").as_deref(),
+        Some("Bearer folder-token"),
+        "nearest folder auth overrides collection auth"
+    );
 }

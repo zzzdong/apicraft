@@ -13,7 +13,7 @@ A modern HTTP client for API testing and debugging, built on **Rune**, **anomaly
 - **TLS**: Native root certificates via rustls, with optional opt-in SSL error ignoring and mTLS client certificates
 - **Timeouts & limits**: Connect timeout, request timeout, in-memory body limit, max response size cap; large bodies stream to disk; cancel in-flight requests
 - **cURL**: Import from cURL commands and export requests as cURL
-- **Collections & runner**: Import OpenAPI 3.x / Swagger 2.0 (JSON/YAML, `$ref`/schema examples, security schemes, servers → `base_url` environment, tag folders) and Postman Collection v2.1; export workspaces as Postman Collection v2.1; run a folder as a collection runner with shared variables/cookies, test results and cancellation
+- **Collections & runner**: Import OpenAPI 3.x / Swagger 2.0 (JSON/YAML, `$ref`/schema examples, security schemes, servers → `base_url` environment, tag folders) and Postman Collection v2.1; export workspaces as Postman Collection v2.1; run collections with iterations, CSV/JSON data files, delay, fail-fast, retries, live progress, JUnit/JSON/HTML reports and inheritance of collection/folder variables, scripts and auth
 - **Code generation**: cURL, Python (requests), Node.js (fetch), Go (net/http), PowerShell, Java (HttpClient), C# (HttpClient), Rust (reqwest), Ruby (Net::HTTP), PHP (cURL), Dart (http), Kotlin (HttpURLConnection), Swift (URLSession), C (libcurl) and raw HTTP/1.1 message in a copyable dialog
 - **Cookies**: Persistent cookie jar with a manager dialog to inspect and delete cookies
 - **Workspaces**: Multiple workspaces with request folders, collection search, request description/tags, environment editing, searchable/deletable history, import/export JSON

@@ -2,13 +2,15 @@
 
 use anomaly_rune_ui::{
     Button, ButtonSize, ButtonTone, Callout, ModalPanel, ModalSheet, ModalWidth, Paint, Picker,
-    PickerOption, PickerStyle, ScrimBounds, SettingsRow,
+    PickerOption, PickerState, PickerStyle, ScrimBounds, SettingsRow,
 };
 use rune::{Color, El, FileDialogOptions, ScrollSpec, TextEdit, Tx, col, el, row, text};
 use rune_kit::{CodeView, IconButtonVariant, TextArea, TextInput};
 use rune_theme_opencode::icons;
 
-use crate::state::{Dialog, EnvVarRow, ImportSource, PostmanState, ProxyMode, SettingsDraft};
+use crate::state::{
+    AuthConfig, AuthType, Dialog, EnvVarRow, ImportSource, PostmanState, ProxyMode, SettingsDraft,
+};
 use crate::ui::{hairline, icon_btn};
 
 pub(crate) fn dialog_name_input(
@@ -837,56 +839,8 @@ fn cookies_panel(s: &PostmanState, p: Paint) -> El {
         .build(p)
 }
 
-fn runner_panel(
-    title: &str,
-    summary: Option<&crate::runner::RunSummary>,
-    running: bool,
-    p: Paint,
-) -> El {
-    let Some(summary) = summary else {
-        let body = col()
-            .key("runner-running")
-            .w_full()
-            .gap(8.0)
-            .px(12.0)
-            .py(16.0)
-            .child(
-                text(if running {
-                    "Running collection…"
-                } else {
-                    "Run has not started yet"
-                })
-                .key("runner-running-title")
-                .font(p.row_title())
-                .color(p.text()),
-            )
-            .child(
-                text("Requests run in order with the active environment and extracted variables.")
-                    .key("runner-running-desc")
-                    .font(p.description())
-                    .color(p.muted()),
-            );
-        let mut panel = ModalPanel::new("runner-dialog", title, ModalWidth::Wide)
-            .body(body)
-            .button(
-                Button::new("Close")
-                    .key("dialog-close")
-                    .on_press(|s: &mut PostmanState| s.dialog = None)
-                    .build(p),
-            );
-        if running {
-            panel = panel.button(
-                Button::new("Cancel run")
-                    .tone(ButtonTone::Danger)
-                    .key("runner-cancel")
-                    .on_press(|s: &mut PostmanState, tx: &mut Tx| s.cancel_runner(tx))
-                    .build(p),
-            );
-        }
-        return panel.build(p);
-    };
-    let rows: Vec<El> = summary
-        .results
+fn runner_result_rows(results: &[crate::runner::RunResult], p: Paint) -> Vec<El> {
+    results
         .iter()
         .enumerate()
         .map(|(index, result)| {
@@ -916,42 +870,47 @@ fn runner_panel(
                     None => String::new(),
                 }
             });
-            row()
+            col()
                 .key(format!("runner-result-{index}"))
                 .w_full()
-                .gap(8.0)
-                .center_y()
+                .gap(2.0)
                 .px(8.0)
                 .py(5.0)
                 .child(
-                    text(mark)
-                        .key(format!("runner-result-mark-{index}"))
-                        .font(p.mono())
-                        .color(p.tone(tone)),
-                )
-                .child(
-                    text(result.method.clone())
-                        .key(format!("runner-result-method-{index}"))
-                        .font(p.meta())
-                        .color(p.muted()),
-                )
-                .child(
-                    text(result.name.clone())
-                        .key(format!("runner-result-name-{index}"))
-                        .font(p.row_title())
-                        .color(p.text())
-                        .grow(1.0)
-                        .shrink()
-                        .truncate(),
-                )
-                .child(
-                    text(format!(
-                        "{status_text} · {} ms{tests_text}",
-                        result.duration_ms
-                    ))
-                    .key(format!("runner-result-meta-{index}"))
-                    .font(p.meta())
-                    .color(p.muted()),
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            text(mark)
+                                .key(format!("runner-result-mark-{index}"))
+                                .font(p.mono())
+                                .color(p.tone(tone)),
+                        )
+                        .child(
+                            text(result.method.clone())
+                                .key(format!("runner-result-method-{index}"))
+                                .font(p.meta())
+                                .color(p.muted()),
+                        )
+                        .child(
+                            text(result.name.clone())
+                                .key(format!("runner-result-name-{index}"))
+                                .font(p.row_title())
+                                .color(p.text())
+                                .grow(1.0)
+                                .shrink()
+                                .truncate(),
+                        )
+                        .child(
+                            text(format!(
+                                "{status_text} · {} ms{tests_text}",
+                                result.duration_ms
+                            ))
+                            .key(format!("runner-result-meta-{index}"))
+                            .font(p.meta())
+                            .color(p.muted()),
+                        ),
                 )
                 .children((!detail.is_empty()).then(|| {
                     text(detail)
@@ -962,18 +921,59 @@ fn runner_panel(
                         .truncate()
                 }))
         })
-        .collect();
-    let body = col()
-        .key("runner-body")
-        .w_full()
-        .gap(6.0)
-        .child(
+        .collect()
+}
+
+fn report_button(
+    label: &str,
+    key: &'static str,
+    file_name: String,
+    report: String,
+    p: Paint,
+) -> El {
+    Button::new(label)
+        .size(ButtonSize::Small)
+        .key(key)
+        .on_press(move |_s: &mut PostmanState, tx: &mut Tx| {
+            let options = FileDialogOptions {
+                title: format!("Save {file_name}"),
+                file_name: Some(file_name.clone()),
+                ..FileDialogOptions::default()
+            };
+            let content = report.clone();
+            tx.save_file(
+                options,
+                move |_s: &mut PostmanState, result, _tx: &mut Tx| {
+                    if let Ok(Some(path)) = result {
+                        let _ = std::fs::write(&path, content.as_bytes());
+                    }
+                },
+            );
+        })
+        .build(p)
+}
+
+fn runner_panel(title: &str, s: &PostmanState, p: Paint) -> El {
+    let running = s.runner_running;
+    if let Some(summary) = &s.runner_summary {
+        let rows = runner_result_rows(&summary.results, p);
+        let mut body = col().key("runner-body").w_full().gap(6.0);
+        if let Some(error) = &summary.error {
+            body = body.child(
+                text(error.clone())
+                    .key("runner-error")
+                    .font(p.description())
+                    .color(p.tone(anomaly_rune_ui::Tone::Danger)),
+            );
+        }
+        body = body.child(
             text(format!(
-                "{} requests · {} passed · {} failed · {} ms{}",
+                "{} requests · {} passed · {} failed · {} ms · {} iterations{}",
                 summary.results.len(),
                 summary.passed(),
                 summary.failed(),
                 summary.duration_ms,
+                summary.iterations,
                 if summary.cancelled {
                     " · cancelled"
                 } else {
@@ -987,17 +987,436 @@ fn runner_panel(
             } else {
                 p.muted()
             }),
+        );
+        body = body.child(
+            row()
+                .key("runner-report-actions")
+                .w_full()
+                .gap(6.0)
+                .child(report_button(
+                    "Export JUnit",
+                    "runner-report-junit",
+                    "report.junit.xml".to_owned(),
+                    crate::runner::report_junit(summary),
+                    p,
+                ))
+                .child(report_button(
+                    "Export JSON",
+                    "runner-report-json",
+                    "report.json".to_owned(),
+                    crate::runner::report_json(summary),
+                    p,
+                ))
+                .child(report_button(
+                    "Export HTML",
+                    "runner-report-html",
+                    "report.html".to_owned(),
+                    crate::runner::report_html(summary),
+                    p,
+                )),
+        );
+        body = body.child(col().key("runner-results").w_full().gap(0.0).children(rows));
+        return ModalPanel::new("runner-dialog", title, ModalWidth::Wide)
+            .body(body)
+            .button(
+                Button::new("Close")
+                    .tone(ButtonTone::Primary)
+                    .key("dialog-close")
+                    .on_press(|s: &mut PostmanState| s.dialog = None)
+                    .build(p),
+            )
+            .build(p);
+    }
+    let progress = s
+        .runner_progress
+        .lock()
+        .map(|guard| guard.clone())
+        .unwrap_or_default();
+    let progress_text = if running {
+        format!(
+            "Running collection… {}/{} completed",
+            progress.completed, progress.total
         )
-        .child(col().key("runner-results").w_full().gap(0.0).children(rows));
-    ModalPanel::new("runner-dialog", title, ModalWidth::Wide)
+    } else {
+        "Run has not started yet".to_owned()
+    };
+    let mut body = col()
+        .key("runner-running")
+        .w_full()
+        .gap(8.0)
+        .px(12.0)
+        .py(16.0)
+        .child(
+            text(progress_text)
+                .key("runner-running-title")
+                .font(p.row_title())
+                .color(p.text()),
+        )
+        .child(
+            text(progress.current.clone().unwrap_or_else(|| {
+                "Requests run with inherited variables, scripts and auth.".to_owned()
+            }))
+            .key("runner-running-desc")
+            .font(p.description())
+            .color(p.muted()),
+        );
+    if !progress.results.is_empty() {
+        let rows = runner_result_rows(&progress.results, p);
+        body = body.child(
+            col()
+                .key("runner-live-results")
+                .w_full()
+                .gap(0.0)
+                .children(rows),
+        );
+    }
+    let mut panel = ModalPanel::new("runner-dialog", title, ModalWidth::Wide)
         .body(body)
         .button(
             Button::new("Close")
-                .tone(ButtonTone::Primary)
                 .key("dialog-close")
                 .on_press(|s: &mut PostmanState| s.dialog = None)
                 .build(p),
+        );
+    if running {
+        panel = panel.button(
+            Button::new("Cancel run")
+                .tone(ButtonTone::Danger)
+                .key("runner-cancel")
+                .on_press(|s: &mut PostmanState, tx: &mut Tx| s.cancel_runner(tx))
+                .build(p),
+        );
+    }
+    panel.build(p)
+}
+
+fn dialog_var_rows(
+    vars: &[EnvVarRow],
+    p: Paint,
+    prefix: &'static str,
+    get_vars: fn(&mut PostmanState) -> &mut Vec<EnvVarRow>,
+) -> Vec<El> {
+    vars.iter()
+        .enumerate()
+        .map(|(index, var)| {
+            let name_input = TextInput::new(&var.name)
+                .placeholder("Variable")
+                .label("Variable name")
+                .width(Some(180.0))
+                .on_edit(move |s: &mut PostmanState| &mut get_vars(s)[index].name)
+                .build(p.k)
+                .key(format!("{prefix}-key-{index}"));
+            let mut value_input = TextInput::new(&var.value)
+                .placeholder("Value")
+                .label("Variable value");
+            if var.is_secret {
+                value_input = value_input.secure();
+            }
+            let value_input = value_input
+                .width(None)
+                .on_edit(move |s: &mut PostmanState| &mut get_vars(s)[index].value)
+                .build(p.k)
+                .key(format!("{prefix}-value-{index}"));
+            let secret = Button::new(if var.is_secret { "Secret" } else { "Plain" })
+                .size(ButtonSize::Small)
+                .key(format!("{prefix}-secret-{index}"))
+                .on_press(move |s: &mut PostmanState| {
+                    if let Some(row) = get_vars(s).get_mut(index) {
+                        row.is_secret = !row.is_secret;
+                    }
+                })
+                .build(p);
+            let remove = icon_btn(
+                &icons::TRASH,
+                "Remove variable",
+                IconButtonVariant::GhostDanger,
+            )
+            .on_press(move |s: &mut PostmanState| {
+                let vars = get_vars(s);
+                if index < vars.len() {
+                    vars.remove(index);
+                }
+                if vars.is_empty() {
+                    vars.push(EnvVarRow::new("", ""));
+                }
+            })
+            .build(p.k)
+            .key(format!("{prefix}-remove-{index}"));
+            row()
+                .key(format!("{prefix}-row-{index}"))
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(name_input)
+                .child(
+                    col()
+                        .key("value-wrap")
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .shrink()
+                        .child(value_input),
+                )
+                .child(secret)
+                .child(remove)
+        })
+        .collect()
+}
+
+fn add_variable_button(
+    p: Paint,
+    key: &'static str,
+    get_vars: fn(&mut PostmanState) -> &mut Vec<EnvVarRow>,
+) -> El {
+    Button::new("Add variable")
+        .size(ButtonSize::Small)
+        .key(key)
+        .on_press(move |s: &mut PostmanState| {
+            get_vars(s).push(EnvVarRow::new("", ""));
+        })
+        .build(p)
+}
+
+fn variables_modal(
+    title: &str,
+    vars: &[EnvVarRow],
+    get_vars: fn(&mut PostmanState) -> &mut Vec<EnvVarRow>,
+    cancel: El,
+    save: El,
+    p: Paint,
+) -> El {
+    let rows = dialog_var_rows(vars, p, "variables-var", get_vars);
+    let body = col()
+        .key("variables-dialog-body")
+        .w_full()
+        .gap(8.0)
+        .child(
+            text("Variable lookup order: Globals < Collection < Folder < Environment < Local.")
+                .key("variables-precedence-hint")
+                .font(p.description())
+                .color(p.muted()),
         )
+        .child(
+            col()
+                .key("variables-dialog-rows")
+                .w_full()
+                .gap(6.0)
+                .children(rows),
+        )
+        .child(add_variable_button(p, "variables-add-var", get_vars));
+    ModalPanel::new("variables-dialog", title.to_owned(), ModalWidth::Wide)
+        .body(body)
+        .button(cancel)
+        .button(save)
+        .build(p)
+}
+
+struct SettingsDialogFns {
+    vars: fn(&mut PostmanState) -> &mut Vec<EnvVarRow>,
+    pre: fn(&mut PostmanState) -> &mut TextEdit,
+    post: fn(&mut PostmanState) -> &mut TextEdit,
+    auth: fn(&mut PostmanState) -> &mut AuthConfig,
+    auth_picker: fn(&mut PostmanState) -> &mut PickerState,
+    api_key_picker: fn(&mut PostmanState) -> &mut PickerState,
+}
+
+fn auth_dialog_input(
+    label: &str,
+    value: &TextEdit,
+    key: &'static str,
+    secure: bool,
+    get_field: fn(&mut AuthConfig) -> &mut TextEdit,
+    get_auth: fn(&mut PostmanState) -> &mut AuthConfig,
+    p: Paint,
+) -> El {
+    let mut input = TextInput::new(value).label(label).placeholder(label);
+    if secure {
+        input = input.secure();
+    }
+    input
+        .width(None)
+        .on_edit(move |s: &mut PostmanState| get_field(get_auth(s)))
+        .build(p.k)
+        .key(key)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn settings_dialog_modal(
+    title: &str,
+    key: &'static str,
+    vars: &[EnvVarRow],
+    pre_script: &TextEdit,
+    test_script: &TextEdit,
+    auth: &AuthConfig,
+    auth_picker: &PickerState,
+    api_key_picker: &PickerState,
+    fns: &SettingsDialogFns,
+    cancel: El,
+    save: El,
+    p: Paint,
+    layer: &mut Vec<El>,
+) -> El {
+    let auth_picker_ui = Picker::new(
+        "settings-auth-type-picker",
+        &[
+            PickerOption::new(AuthType::None.id(), AuthType::None.label()),
+            PickerOption::new(AuthType::BasicAuth.id(), AuthType::BasicAuth.label()),
+            PickerOption::new(AuthType::BearerToken.id(), AuthType::BearerToken.label()),
+            PickerOption::new(AuthType::ApiKey.id(), AuthType::ApiKey.label()),
+            PickerOption::new(AuthType::DigestAuth.id(), AuthType::DigestAuth.label()),
+        ],
+        Some(auth.auth_type.id()),
+        auth_picker,
+        fns.auth_picker,
+    )
+    .style(PickerStyle::Field)
+    .label("Authentication")
+    .width(200.0)
+    .on_choose(|s: &mut PostmanState, id, _: &mut Tx| {
+        let auth_type = AuthType::from_id(id);
+        match &mut s.dialog {
+            Some(Dialog::FolderSettings { auth, .. })
+            | Some(Dialog::CollectionSettings { auth, .. }) => auth.auth_type = auth_type,
+            _ => {}
+        }
+    })
+    .build(p, layer)
+    .key("settings-auth-type");
+    let get_auth = fns.auth;
+    let auth_fields: Vec<El> = match auth.auth_type {
+        AuthType::BasicAuth | AuthType::DigestAuth => vec![
+            auth_dialog_input(
+                "Username",
+                &auth.username,
+                "settings-auth-username",
+                false,
+                |auth| &mut auth.username,
+                get_auth,
+                p,
+            ),
+            auth_dialog_input(
+                "Password",
+                &auth.password,
+                "settings-auth-password",
+                true,
+                |auth| &mut auth.password,
+                get_auth,
+                p,
+            ),
+        ],
+        AuthType::BearerToken => vec![auth_dialog_input(
+            "Token",
+            &auth.token,
+            "settings-auth-token",
+            true,
+            |auth| &mut auth.token,
+            get_auth,
+            p,
+        )],
+        AuthType::ApiKey => {
+            let location_picker = Picker::new(
+                "settings-auth-api-key-location",
+                &[
+                    PickerOption::new("header", "Header"),
+                    PickerOption::new("query", "Query Param"),
+                ],
+                Some(match auth.api_key_location {
+                    crate::state::ApiKeyLocation::Header => "header",
+                    crate::state::ApiKeyLocation::Query => "query",
+                }),
+                api_key_picker,
+                fns.api_key_picker,
+            )
+            .style(PickerStyle::Field)
+            .label("Add to")
+            .width(180.0)
+            .on_choose(|s: &mut PostmanState, id, _: &mut Tx| {
+                let location = if id == "query" {
+                    crate::state::ApiKeyLocation::Query
+                } else {
+                    crate::state::ApiKeyLocation::Header
+                };
+                match &mut s.dialog {
+                    Some(Dialog::FolderSettings { auth, .. })
+                    | Some(Dialog::CollectionSettings { auth, .. }) => {
+                        auth.api_key_location = location;
+                    }
+                    _ => {}
+                }
+            })
+            .build(p, layer)
+            .key("settings-auth-api-key-location");
+            vec![
+                auth_dialog_input(
+                    "Key",
+                    &auth.api_key,
+                    "settings-auth-api-key",
+                    false,
+                    |auth| &mut auth.api_key,
+                    get_auth,
+                    p,
+                ),
+                auth_dialog_input(
+                    "Value",
+                    &auth.api_key_value,
+                    "settings-auth-api-key-value",
+                    true,
+                    |auth| &mut auth.api_key_value,
+                    get_auth,
+                    p,
+                ),
+                location_picker,
+            ]
+        }
+        _ => vec![
+            text("No authentication configured for this level.")
+                .key("settings-auth-none")
+                .font(p.description())
+                .color(p.muted()),
+        ],
+    };
+    let pre_ui = TextArea::new(pre_script)
+        .rows(4)
+        .width(None)
+        .label("Pre-request script")
+        .placeholder("Runs before every request in this scope")
+        .on_edit(fns.pre)
+        .build(p.k)
+        .key("settings-pre-script");
+    let test_ui = TextArea::new(test_script)
+        .rows(4)
+        .width(None)
+        .label("Tests")
+        .placeholder("Runs after every request in this scope")
+        .on_edit(fns.post)
+        .build(p.k)
+        .key("settings-test-script");
+    let rows = dialog_var_rows(vars, p, "settings-var", fns.vars);
+    let body = col()
+        .key("scope-settings-body")
+        .w_full()
+        .gap(8.0)
+        .child(
+            text("Authentication")
+                .key("settings-auth-label")
+                .font(p.meta())
+                .color(p.muted()),
+        )
+        .child(auth_picker_ui)
+        .children(auth_fields)
+        .child(pre_ui)
+        .child(test_ui)
+        .child(
+            text("Variables")
+                .key("settings-vars-label")
+                .font(p.meta())
+                .color(p.muted()),
+        )
+        .child(col().key("settings-vars").w_full().gap(6.0).children(rows))
+        .child(add_variable_button(p, "settings-add-var", fns.vars));
+    ModalPanel::new(key, title.to_owned(), ModalWidth::Wide)
+        .body(body)
+        .button(cancel)
+        .button(save)
         .build(p)
 }
 
@@ -1091,73 +1510,14 @@ pub(crate) fn dialog_overlay(s: &PostmanState, p: Paint, layer: &mut Vec<El>) {
                 })
                 .build(p.k)
                 .key("dialog-name");
-            let var_rows: Vec<El> = vars
-                .iter()
-                .enumerate()
-                .map(|(index, var)| {
-                    let key_input = TextInput::new(&var.name)
-                        .placeholder("Variable")
-                        .label("Variable name")
-                        .width(Some(180.0))
-                        .on_edit(move |s: &mut PostmanState| match &mut s.dialog {
-                            Some(Dialog::Environment { vars, .. }) => &mut vars[index].name,
-                            _ => unreachable!("environment dialog is open"),
-                        })
-                        .build(p.k)
-                        .key(format!("dialog-var-key-{index}"));
-                    let value_input = TextInput::new(&var.value)
-                        .placeholder("Value")
-                        .label("Variable value")
-                        .width(None)
-                        .on_edit(move |s: &mut PostmanState| match &mut s.dialog {
-                            Some(Dialog::Environment { vars, .. }) => &mut vars[index].value,
-                            _ => unreachable!("environment dialog is open"),
-                        })
-                        .build(p.k)
-                        .key(format!("dialog-var-value-{index}"));
-                    let remove = icon_btn(
-                        &icons::TRASH,
-                        "Remove variable",
-                        IconButtonVariant::GhostDanger,
-                    )
-                    .on_press(move |s: &mut PostmanState| {
-                        if let Some(Dialog::Environment { vars, .. }) = &mut s.dialog {
-                            if index < vars.len() {
-                                vars.remove(index);
-                            }
-                            if vars.is_empty() {
-                                vars.push(EnvVarRow::new("", ""));
-                            }
-                        }
-                    })
-                    .build(p.k)
-                    .key(format!("dialog-var-remove-{index}"));
-                    row()
-                        .key(format!("dialog-var-row-{index}"))
-                        .w_full()
-                        .gap(8.0)
-                        .center_y()
-                        .child(key_input)
-                        .child(
-                            col()
-                                .key("value-wrap")
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .shrink()
-                                .child(value_input),
-                        )
-                        .child(remove)
-                })
-                .collect();
-            let add_var = Button::new("Add variable")
-                .size(ButtonSize::Small)
-                .key("dialog-add-var")
-                .on_press(|s: &mut PostmanState| {
-                    if let Some(Dialog::Environment { vars, .. }) = &mut s.dialog {
-                        vars.push(EnvVarRow::new("", ""));
-                    }
-                })
-                .build(p);
+            let var_rows = dialog_var_rows(vars, p, "dialog-var", |s| match &mut s.dialog {
+                Some(Dialog::Environment { vars, .. }) => vars,
+                _ => unreachable!("environment dialog is open"),
+            });
+            let add_var = add_variable_button(p, "dialog-add-var", |s| match &mut s.dialog {
+                Some(Dialog::Environment { vars, .. }) => vars,
+                _ => unreachable!("environment dialog is open"),
+            });
             let body = col()
                 .key("env-dialog-body")
                 .w_full()
@@ -1205,6 +1565,235 @@ pub(crate) fn dialog_overlay(s: &PostmanState, p: Paint, layer: &mut Vec<El>) {
             }
             panel.build(p)
         }
+        Dialog::Variables { title, vars, .. } => variables_modal(
+            title,
+            vars,
+            |s| match &mut s.dialog {
+                Some(Dialog::Variables { vars, .. }) => vars,
+                _ => unreachable!("variables dialog is open"),
+            },
+            cancel,
+            save,
+            p,
+        ),
+        Dialog::FolderSettings {
+            vars,
+            pre_script,
+            test_script,
+            auth,
+            auth_picker,
+            api_key_picker,
+            ..
+        } => {
+            let fns = SettingsDialogFns {
+                vars: |s| match &mut s.dialog {
+                    Some(Dialog::FolderSettings { vars, .. }) => vars,
+                    _ => unreachable!("folder settings dialog is open"),
+                },
+                pre: |s| match &mut s.dialog {
+                    Some(Dialog::FolderSettings { pre_script, .. }) => pre_script.as_mut(),
+                    _ => unreachable!("folder settings dialog is open"),
+                },
+                post: |s| match &mut s.dialog {
+                    Some(Dialog::FolderSettings { test_script, .. }) => test_script.as_mut(),
+                    _ => unreachable!("folder settings dialog is open"),
+                },
+                auth: |s| match &mut s.dialog {
+                    Some(Dialog::FolderSettings { auth, .. }) => auth,
+                    _ => unreachable!("folder settings dialog is open"),
+                },
+                auth_picker: |s| match &mut s.dialog {
+                    Some(Dialog::FolderSettings { auth_picker, .. }) => auth_picker,
+                    _ => unreachable!("folder settings dialog is open"),
+                },
+                api_key_picker: |s| match &mut s.dialog {
+                    Some(Dialog::FolderSettings { api_key_picker, .. }) => api_key_picker,
+                    _ => unreachable!("folder settings dialog is open"),
+                },
+            };
+            settings_dialog_modal(
+                "Folder settings",
+                "folder-settings-dialog",
+                vars,
+                pre_script,
+                test_script,
+                auth,
+                auth_picker,
+                api_key_picker,
+                &fns,
+                cancel,
+                save,
+                p,
+                layer,
+            )
+        }
+        Dialog::CollectionSettings {
+            vars,
+            pre_script,
+            test_script,
+            auth,
+            auth_picker,
+            api_key_picker,
+        } => {
+            let fns = SettingsDialogFns {
+                vars: |s| match &mut s.dialog {
+                    Some(Dialog::CollectionSettings { vars, .. }) => vars,
+                    _ => unreachable!("collection settings dialog is open"),
+                },
+                pre: |s| match &mut s.dialog {
+                    Some(Dialog::CollectionSettings { pre_script, .. }) => pre_script.as_mut(),
+                    _ => unreachable!("collection settings dialog is open"),
+                },
+                post: |s| match &mut s.dialog {
+                    Some(Dialog::CollectionSettings { test_script, .. }) => test_script.as_mut(),
+                    _ => unreachable!("collection settings dialog is open"),
+                },
+                auth: |s| match &mut s.dialog {
+                    Some(Dialog::CollectionSettings { auth, .. }) => auth,
+                    _ => unreachable!("collection settings dialog is open"),
+                },
+                auth_picker: |s| match &mut s.dialog {
+                    Some(Dialog::CollectionSettings { auth_picker, .. }) => auth_picker,
+                    _ => unreachable!("collection settings dialog is open"),
+                },
+                api_key_picker: |s| match &mut s.dialog {
+                    Some(Dialog::CollectionSettings { api_key_picker, .. }) => api_key_picker,
+                    _ => unreachable!("collection settings dialog is open"),
+                },
+            };
+            settings_dialog_modal(
+                "Collection settings",
+                "collection-settings-dialog",
+                vars,
+                pre_script,
+                test_script,
+                auth,
+                auth_picker,
+                api_key_picker,
+                &fns,
+                cancel,
+                save,
+                p,
+                layer,
+            )
+        }
+        Dialog::BulkEdit { title, text, .. } => {
+            let editor = TextArea::new(text)
+                .rows(16)
+                .width(None)
+                .label("One entry per line")
+                .on_edit(|s: &mut PostmanState| match &mut s.dialog {
+                    Some(Dialog::BulkEdit { text, .. }) => text.as_mut(),
+                    _ => unreachable!("bulk edit dialog is open"),
+                })
+                .build(p.k)
+                .key("bulk-edit-text");
+            ModalPanel::new("bulk-edit-dialog", title.clone(), ModalWidth::Wide)
+                .body(editor)
+                .button(cancel)
+                .button(save)
+                .build(p)
+        }
+        Dialog::RunnerSetup {
+            title,
+            iterations,
+            data_file,
+            delay_ms,
+            retries,
+            fail_fast,
+            ..
+        } => {
+            let iterations = TextInput::new(iterations)
+                .label("Iterations")
+                .placeholder("1")
+                .width(Some(160.0))
+                .on_edit(|s: &mut PostmanState| match &mut s.dialog {
+                    Some(Dialog::RunnerSetup { iterations, .. }) => iterations,
+                    _ => unreachable!("runner setup dialog is open"),
+                })
+                .build(p.k)
+                .key("runner-setup-iterations");
+            let browse = icon_btn(
+                &icons::OPEN_FILE,
+                "Choose data file",
+                IconButtonVariant::GhostMuted,
+            )
+            .on_press(|_s: &mut PostmanState, tx: &mut Tx| {
+                let options = FileDialogOptions {
+                    title: "Choose CSV or JSON data file".to_owned(),
+                    ..FileDialogOptions::default()
+                }
+                .filter("CSV / JSON", &["csv", "json"]);
+                tx.open_file(options, |s: &mut PostmanState, result, _tx| {
+                    if let Ok(Some(path)) = result
+                        && let Some(Dialog::RunnerSetup { data_file, .. }) = &mut s.dialog
+                    {
+                        *data_file = TextEdit::new(path.to_string_lossy().to_string());
+                    }
+                });
+            })
+            .build(p.k)
+            .key("runner-setup-browse");
+            let data_file = TextInput::new(data_file)
+                .label("Data file (CSV or JSON)")
+                .placeholder("Optional path to CSV or JSON rows")
+                .width(None)
+                .trailing(browse)
+                .on_edit(|s: &mut PostmanState| match &mut s.dialog {
+                    Some(Dialog::RunnerSetup { data_file, .. }) => data_file,
+                    _ => unreachable!("runner setup dialog is open"),
+                })
+                .build(p.k)
+                .key("runner-setup-data-file");
+            let delay_ms = TextInput::new(delay_ms)
+                .label("Delay between requests (ms)")
+                .placeholder("0")
+                .width(Some(180.0))
+                .on_edit(|s: &mut PostmanState| match &mut s.dialog {
+                    Some(Dialog::RunnerSetup { delay_ms, .. }) => delay_ms,
+                    _ => unreachable!("runner setup dialog is open"),
+                })
+                .build(p.k)
+                .key("runner-setup-delay");
+            let retries = TextInput::new(retries)
+                .label("Retries per request")
+                .placeholder("0")
+                .width(Some(180.0))
+                .on_edit(|s: &mut PostmanState| match &mut s.dialog {
+                    Some(Dialog::RunnerSetup { retries, .. }) => retries,
+                    _ => unreachable!("runner setup dialog is open"),
+                })
+                .build(p.k)
+                .key("runner-setup-retries");
+            let fail_fast_row =
+                SettingsRow::new("runner-setup-fail-fast-row", "Stop on first failure")
+                    .description("Fail-fast cancels remaining requests after a failing request.")
+                    .switch(*fail_fast, |s: &mut PostmanState, on| {
+                        if let Some(Dialog::RunnerSetup { fail_fast, .. }) = &mut s.dialog {
+                            *fail_fast = on;
+                        }
+                    })
+                    .build(p);
+            let body = col()
+                .key("runner-setup-body")
+                .w_full()
+                .gap(10.0)
+                .child(
+                    row()
+                        .w_full()
+                        .gap(12.0)
+                        .child(iterations)
+                        .child(delay_ms)
+                        .child(retries),
+                )
+                .child(data_file)
+                .child(fail_fast_row);
+            ModalPanel::new("runner-setup-dialog", title.clone(), ModalWidth::Medium)
+                .body(body)
+                .button(cancel)
+                .button(save)
+                .build(p)
+        }
         Dialog::Settings(draft) => settings_panel(draft, cancel, p, layer),
         Dialog::Import {
             source,
@@ -1235,9 +1824,7 @@ pub(crate) fn dialog_overlay(s: &PostmanState, p: Paint, layer: &mut Vec<El>) {
         Dialog::History => history_panel(s, p),
         Dialog::CodeGen { target, code } => codegen_panel(*target, code, p),
         Dialog::Cookies => cookies_panel(s, p),
-        Dialog::Runner { title } => {
-            runner_panel(title, s.runner_summary.as_ref(), s.runner_running, p)
-        }
+        Dialog::Runner { title } => runner_panel(title, s, p),
     };
 
     ModalSheet::new("dialog-sheet", panel)

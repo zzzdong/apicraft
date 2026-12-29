@@ -11,11 +11,12 @@ pub(crate) mod context_menu;
 pub(crate) mod dialog;
 pub(crate) mod pickers;
 pub(crate) mod request;
+pub(crate) mod request_extras;
 pub(crate) mod response;
 pub(crate) mod sidebar;
 
 pub(crate) const SIDEBAR_WIDTH: f32 = 260.0;
-pub(crate) const REQUEST_PANEL_H: f32 = 238.0;
+pub(crate) const REQUEST_PANEL_H: f32 = 280.0;
 pub(crate) const PRIMARY_KEY: &str = if cfg!(target_os = "macos") {
     "⌘"
 } else {

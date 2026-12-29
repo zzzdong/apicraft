@@ -42,6 +42,8 @@ pub(super) fn generate_python(spec: &RequestSpec, vars: &[(String, String)]) -> 
             | BodyType::Html
             | BodyType::JavaScript
             | BodyType::RawText
+            | BodyType::Graphql
+            | BodyType::Binary
             | BodyType::None => {
                 let body = py_escape(&substitute_variables(&spec.body, vars));
                 lines.push(format!("data = \"{body}\""));

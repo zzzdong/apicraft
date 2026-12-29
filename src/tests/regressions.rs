@@ -432,6 +432,7 @@ fn response_tab_is_typed_and_drives_ui_state() {
             status: 200,
             reason: "OK".to_owned(),
             body: "[]".to_owned(),
+            raw_body: Vec::new(),
             bytes_received: 2,
             body_file: None,
             headers: vec![],
