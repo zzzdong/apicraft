@@ -143,6 +143,7 @@ pub struct SettingsDraft {
     pub memory_limit: TextEdit,
     pub max_response: TextEdit,
     pub picker: PickerState,
+    pub theme_picker: PickerState,
 }
 
 impl SettingsDraft {
@@ -166,14 +167,12 @@ impl SettingsDraft {
             memory_limit: TextEdit::new(settings.memory_limit_mb.to_string()),
             max_response: TextEdit::new(settings.max_response_mb.to_string()),
             picker: PickerState::new(),
+            theme_picker: PickerState::new(),
         }
     }
 
-    fn parse_limit(text: &str, fallback: u64) -> u64 {
-        text.trim()
-            .parse::<u64>()
-            .unwrap_or(fallback)
-            .clamp(1, 3600)
+    fn parse_limit(text: &str, fallback: u64, max: u64) -> u64 {
+        text.trim().parse::<u64>().unwrap_or(fallback).clamp(1, max)
     }
 
     pub fn apply(&self) -> AppSettings {
@@ -194,13 +193,23 @@ impl SettingsDraft {
             connect_timeout_secs: Self::parse_limit(
                 &self.connect_timeout.text,
                 defaults.connect_timeout_secs,
+                3600,
             ),
             request_timeout_secs: Self::parse_limit(
                 &self.request_timeout.text,
                 defaults.request_timeout_secs,
+                3600,
             ),
-            memory_limit_mb: Self::parse_limit(&self.memory_limit.text, defaults.memory_limit_mb),
-            max_response_mb: Self::parse_limit(&self.max_response.text, defaults.max_response_mb),
+            memory_limit_mb: Self::parse_limit(
+                &self.memory_limit.text,
+                defaults.memory_limit_mb,
+                4096,
+            ),
+            max_response_mb: Self::parse_limit(
+                &self.max_response.text,
+                defaults.max_response_mb,
+                4096,
+            ),
         }
     }
 }
@@ -247,6 +256,6 @@ mod tests {
         let applied = draft.apply();
         assert_eq!(applied.connect_timeout_secs, 10);
         assert_eq!(applied.request_timeout_secs, 1);
-        assert_eq!(applied.memory_limit_mb, 3600);
+        assert_eq!(applied.memory_limit_mb, 4096);
     }
 }

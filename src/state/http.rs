@@ -27,6 +27,44 @@ fn is_redirect(status: u16) -> bool {
     matches!(status, 301 | 302 | 303 | 307 | 308)
 }
 
+/// Removes `.` and `..` segments from a URI path (RFC 3986 §5.2.4).
+fn normalize_path(path: &str) -> String {
+    let trailing_slash = path.ends_with('/') || matches!(path.rsplit('/').next(), Some("." | ".."));
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in path.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            other => segments.push(other),
+        }
+    }
+    let mut out = format!("/{}", segments.join("/"));
+    if trailing_slash && !out.ends_with('/') {
+        out.push('/');
+    }
+    out
+}
+
+fn normalize_uri_path(uri: &http::Uri) -> http::Uri {
+    let normalized = normalize_path(uri.path());
+    let mut out = String::new();
+    if let Some(scheme) = uri.scheme_str() {
+        out.push_str(scheme);
+        out.push_str("://");
+    }
+    if let Some(authority) = uri.authority() {
+        out.push_str(authority.as_str());
+    }
+    out.push_str(&normalized);
+    if let Some(query) = uri.query() {
+        out.push('?');
+        out.push_str(query);
+    }
+    out.parse().unwrap_or_else(|_| uri.clone())
+}
+
 /// Resolves a `Location` header value against the base request URI (RFC 3986 §5.2 subset).
 fn resolve_redirect_location(base: &http::Uri, location: &str) -> Option<http::Uri> {
     let location = location.trim();
@@ -35,7 +73,10 @@ fn resolve_redirect_location(base: &http::Uri, location: &str) -> Option<http::U
     }
     let lower = location.to_ascii_lowercase();
     if lower.starts_with("http://") || lower.starts_with("https://") {
-        return location.parse::<http::Uri>().ok();
+        return location
+            .parse::<http::Uri>()
+            .ok()
+            .map(|uri| normalize_uri_path(&uri));
     }
     let scheme = base.scheme_str()?;
     let host = base.host()?;
@@ -51,11 +92,12 @@ fn resolve_redirect_location(base: &http::Uri, location: &str) -> Option<http::U
         }
         return format!("{scheme}://{auth}/{path}")
             .parse::<http::Uri>()
-            .ok();
+            .ok()
+            .map(|uri| normalize_uri_path(&uri));
     } else if location.starts_with('/') {
         location.to_owned()
     } else if let Some(query) = location.strip_prefix('?') {
-        format!("{}?{query}", base.path())
+        format!("{}?{query}", normalize_path(base.path()))
     } else {
         // Relative reference: resolve against the directory of the base path.
         let mut dir = base.path();
@@ -69,6 +111,7 @@ fn resolve_redirect_location(base: &http::Uri, location: &str) -> Option<http::U
     format!("{scheme}://{authority}{path}")
         .parse::<http::Uri>()
         .ok()
+        .map(|uri| normalize_uri_path(&uri))
 }
 
 /// Runs one compiled request inside the shared tokio runtime; cancels cleanly on `cancel` or timeout.
@@ -678,7 +721,12 @@ pub(crate) fn append_query(url: &str, pairs: &[(String, String)]) -> String {
     if pairs.is_empty() {
         return url.to_owned();
     }
-    let mut out = url.to_owned();
+    // Keep any fragment at the very end; inserting after '#' would send no query at all.
+    let (base, fragment) = match url.split_once('#') {
+        Some((base, fragment)) => (base, Some(fragment)),
+        None => (url, None),
+    };
+    let mut out = base.to_owned();
     let mut separator = if out.contains('?') {
         if out.ends_with('?') || out.ends_with('&') {
             ""
@@ -694,6 +742,10 @@ pub(crate) fn append_query(url: &str, pairs: &[(String, String)]) -> String {
         out.push('=');
         out.push_str(&encode_query_component(value));
         separator = "&";
+    }
+    if let Some(fragment) = fragment {
+        out.push('#');
+        out.push_str(fragment);
     }
     out
 }
@@ -714,8 +766,8 @@ pub(crate) fn encode_query_component(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        format_iso_timestamp, run_post_response_script, substitute_variables,
-        take_query_params_from_url,
+        append_query, format_iso_timestamp, resolve_redirect_location, run_post_response_script,
+        substitute_variables, take_query_params_from_url,
     };
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -780,6 +832,33 @@ mod tests {
             take_query_params_from_url("https://api.test/plain"),
             ("https://api.test/plain".to_owned(), Vec::new())
         );
+    }
+
+    #[test]
+    fn append_query_inserts_before_url_fragment_and_encodes_values() {
+        assert_eq!(
+            append_query(
+                "https://api.test/items#section",
+                &[("a".into(), "1".into())]
+            ),
+            "https://api.test/items?a=1#section"
+        );
+        assert_eq!(
+            append_query(
+                "https://api.test/items?q=0#section",
+                &[("a b".into(), "1&2".into())]
+            ),
+            "https://api.test/items?q=0&a%20b=1%262#section"
+        );
+    }
+
+    #[test]
+    fn resolve_redirect_normalizes_dot_segments() {
+        let base: http::Uri = "https://api.test/a/b/c?x=1".parse().unwrap();
+        let next = resolve_redirect_location(&base, "../d/./e").unwrap();
+        assert_eq!(next.to_string(), "https://api.test/a/d/e");
+        let next = resolve_redirect_location(&base, "/a/b/../../z?y=2").unwrap();
+        assert_eq!(next.to_string(), "https://api.test/z?y=2");
     }
 
     #[test]

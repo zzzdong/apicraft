@@ -2,7 +2,7 @@
 
 use anomaly_rune_ui::{
     Button, ButtonSize, ButtonTone, Callout, ModalPanel, ModalSheet, ModalWidth, Paint, Picker,
-    PickerStyle, ScrimBounds, SettingsRow,
+    PickerOption, PickerStyle, ScrimBounds, SettingsRow,
 };
 use rune::{Color, El, FileDialogOptions, ScrollSpec, TextEdit, Tx, col, el, row, text};
 use rune_kit::{CodeView, IconButtonVariant, TextArea, TextInput};
@@ -166,16 +166,42 @@ fn settings_panel(draft: &SettingsDraft, cancel: El, p: Paint, layer: &mut Vec<E
                 .build(p.k),
         )
         .build(p);
+    let theme_options = [
+        PickerOption::new("system", "System"),
+        PickerOption::new("dark", "Dark"),
+        PickerOption::new("light", "Light"),
+    ];
+    let theme_selection = match draft.dark_mode.text.trim() {
+        "dark" => "dark",
+        "light" => "light",
+        _ => "system",
+    };
+    let theme_picker = Picker::new(
+        "settings-theme-picker",
+        &theme_options,
+        Some(theme_selection),
+        &draft.theme_picker,
+        |s: &mut PostmanState| match &mut s.dialog {
+            Some(Dialog::Settings(draft)) => &mut draft.theme_picker,
+            _ => unreachable!("settings dialog is open"),
+        },
+    )
+    .style(PickerStyle::Field)
+    .label("Theme")
+    .width(180.0)
+    .on_choose(|s: &mut PostmanState, id, _: &mut Tx| {
+        if let Some(Dialog::Settings(draft)) = &mut s.dialog {
+            draft.dark_mode = TextEdit::new(match id {
+                "dark" => "dark",
+                "light" => "light",
+                _ => "system",
+            });
+        }
+    })
+    .build(p, layer);
     let dark_mode_row = SettingsRow::new("settings-dark-mode-row", "Theme")
         .description("Application color theme.")
-        .switch(
-            matches!(draft.dark_mode.text.trim(), "dark" | "Dark"),
-            |s: &mut PostmanState, on| {
-                if let Some(Dialog::Settings(draft)) = &mut s.dialog {
-                    draft.dark_mode = TextEdit::new(if on { "dark" } else { "light" });
-                }
-            },
-        )
+        .control(theme_picker)
         .build(p);
     let body = col()
         .key("settings-body")
@@ -374,7 +400,7 @@ fn import_file_button(
                     });
                 match outcome {
                     Ok(contents) => {
-                        if let Some(dialog) = &mut s.dialog {
+                        if let Some(dialog @ Dialog::Import { .. }) = &mut s.dialog {
                             **target(dialog) = TextEdit::new(contents);
                             if let Dialog::Import { error, .. } = dialog {
                                 *error = None;
@@ -706,6 +732,11 @@ fn cookies_panel(s: &PostmanState, p: Paint) -> El {
             .iter()
             .enumerate()
             .map(|(index, cookie)| {
+                let identity = (
+                    cookie.name.clone(),
+                    cookie.domain.clone(),
+                    cookie.path.clone(),
+                );
                 let mut flags: Vec<String> = Vec::new();
                 if cookie.secure {
                     flags.push("Secure".to_owned());
@@ -758,8 +789,12 @@ fn cookies_panel(s: &PostmanState, p: Paint) -> El {
                             IconButtonVariant::GhostDanger,
                         )
                         .on_press(move |s: &mut PostmanState, tx: &mut Tx| {
-                            if index < s.cookie_jar.cookies.len() {
-                                s.cookie_jar.cookies.remove(index);
+                            if let Some(pos) = s.cookie_jar.cookies.iter().position(|cookie| {
+                                cookie.name == identity.0
+                                    && cookie.domain == identity.1
+                                    && cookie.path == identity.2
+                            }) {
+                                s.cookie_jar.cookies.remove(pos);
                             }
                             tx.instant();
                         })

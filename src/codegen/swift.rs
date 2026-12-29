@@ -19,6 +19,11 @@ fn swift_escape(s: &str) -> String {
     out
 }
 
+/// Removes CR/LF from values interpolated into multipart header lines.
+fn header_safe(s: &str) -> String {
+    s.replace(['\r', '\n'], "")
+}
+
 pub(super) fn generate_swift(spec: &RequestSpec, vars: &[(String, String)]) -> String {
     let method = spec.method.label();
     let url = swift_escape(&compiled_url(spec, vars));
@@ -65,7 +70,7 @@ pub(super) fn generate_swift(spec: &RequestSpec, vars: &[(String, String)]) -> S
                     if !param.is_named() {
                         continue;
                     }
-                    let name = swift_escape(&substitute_variables(param.name.trim(), vars));
+                    let name = header_safe(&substitute_variables(param.name.trim(), vars));
                     let mut head = format!("--{boundary}\r\n");
                     if param.is_file
                         && let Some(path) = &param.file_path
@@ -81,10 +86,14 @@ pub(super) fn generate_swift(spec: &RequestSpec, vars: &[(String, String)]) -> S
                             .as_deref()
                             .unwrap_or("application/octet-stream");
                         head.push_str(&format!(
-                            "Content-Disposition: form-data; name=\"{name}\"; filename=\"{}\"\r\nContent-Type: {content_type}\r\n\r\n",
-                            swift_escape(&file_name)
+                            "Content-Disposition: form-data; name=\"{name}\"; filename=\"{}\"\r\nContent-Type: {}\r\n\r\n",
+                            header_safe(&file_name),
+                            header_safe(content_type)
                         ));
-                        lines.push(format!("body.append(Data(\"{head}\".utf8))"));
+                        lines.push(format!(
+                            "body.append(Data(\"{}\".utf8))",
+                            swift_escape(&head)
+                        ));
                         lines.push(format!(
                             "body.append(try Data(contentsOf: URL(fileURLWithPath: \"{}\")))",
                             swift_escape(&path.to_string_lossy())
@@ -94,9 +103,12 @@ pub(super) fn generate_swift(spec: &RequestSpec, vars: &[(String, String)]) -> S
                     }
                     head.push_str(&format!(
                         "Content-Disposition: form-data; name=\"{name}\"\r\n\r\n{}\r\n",
-                        swift_escape(&substitute_variables(&param.value, vars))
+                        substitute_variables(&param.value, vars)
                     ));
-                    lines.push(format!("body.append(Data(\"{head}\".utf8))"));
+                    lines.push(format!(
+                        "body.append(Data(\"{}\".utf8))",
+                        swift_escape(&head)
+                    ));
                 }
                 lines.push(format!("body.append(Data(\"--{boundary}--\\r\\n\".utf8))"));
                 lines.push("request.httpBody = body".to_owned());

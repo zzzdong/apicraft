@@ -1,10 +1,13 @@
 //! cURL command-line import and generation.
 //!
 //! Supports the common subset of `curl(1)` flags used when copying requests from a browser or
-//! terminal: method, URL, headers, plain-text/`--json` bodies, `-u` basic auth, `-G`, `-I`, `-A`.
+//! terminal: method, URL, headers, plain-text/`--json` bodies, `-F` multipart forms, `-u` basic
+//! auth, `-G`, `-I`, `-A`.
 //! Unsupported flags produce an explicit error instead of silently dropping data.
 
-use crate::state::{BodyType, MethodChoice, RequestSpec, http::encode_query_component};
+use std::path::PathBuf;
+
+use crate::state::{BodyType, KvPair, MethodChoice, RequestSpec, http::encode_query_component};
 use crate::util::base64_encode;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -15,6 +18,8 @@ pub struct CurlRequest {
     pub query_params: Vec<(String, String)>,
     pub body_type: BodyType,
     pub body: String,
+    /// Fields parsed from `-F` / `--form` (multipart/form-data).
+    pub form_params: Vec<KvPair>,
 }
 
 /// Derives a short display name for a parsed cURL command.
@@ -76,6 +81,8 @@ pub fn parse(command: &str) -> Result<CurlRequest, String> {
                 | "--data-ascii"
                 | "--data-urlencode"
                 | "--json"
+                | "-F"
+                | "--form"
                 | "-u"
                 | "--user"
                 | "-A"
@@ -131,6 +138,11 @@ pub fn parse(command: &str) -> Result<CurlRequest, String> {
             "--json" => {
                 data_parts.push(value.expect("checked above"));
                 saw_json = true;
+            }
+            "-F" | "--form" => {
+                let field = value.expect("checked above");
+                out.form_params.push(parse_form_field(&field));
+                out.body_type = BodyType::MultipartForm;
             }
             "-u" | "--user" => {
                 let credentials = value.expect("checked above");
@@ -211,7 +223,10 @@ pub fn parse(command: &str) -> Result<CurlRequest, String> {
             out.body_type = BodyType::RawText;
         }
         out.body = data_parts.join("&");
-        if out.method.is_none() && !out.body.is_empty() {
+        if !out.form_params.is_empty() {
+            out.body.clear();
+        }
+        if out.method.is_none() && (!out.body.is_empty() || !out.form_params.is_empty()) {
             out.method = Some(MethodChoice::Post);
         }
     }
@@ -220,6 +235,40 @@ pub fn parse(command: &str) -> Result<CurlRequest, String> {
         return Err("No URL found in cURL command.".to_owned());
     }
     Ok(out)
+}
+
+/// Parses one `-F name=value` field, including `@path` file uploads and `;filename=`/`;type=`.
+fn parse_form_field(field: &str) -> KvPair {
+    let Some((name, raw)) = field.split_once('=') else {
+        return KvPair::new(field.trim(), "");
+    };
+    let name = name.trim().to_owned();
+    if let Some(file_spec) = raw.strip_prefix('@') {
+        let (path, attrs) = match file_spec.split_once(';') {
+            Some((path, attrs)) => (path, Some(attrs)),
+            None => (file_spec, None),
+        };
+        let mut pair = KvPair::new(name, "");
+        pair.is_file = true;
+        pair.file_path = Some(PathBuf::from(path));
+        if let Some(attrs) = attrs {
+            for attr in attrs.split(';') {
+                if let Some((key, val)) = attr.trim().split_once('=') {
+                    match key.trim() {
+                        "filename" => pair.file_name = Some(val.trim().to_owned()),
+                        "type" => pair.file_content_type = Some(val.trim().to_owned()),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        return pair;
+    }
+    if let Some(path) = raw.strip_prefix('<') {
+        let contents = std::fs::read_to_string(path).unwrap_or_default();
+        return KvPair::new(name, contents);
+    }
+    KvPair::new(name, raw.to_owned())
 }
 
 /// Generates a POSIX-shell-quoted cURL command from the canonical request spec.
@@ -434,7 +483,11 @@ mod tests {
 
     #[test]
     fn rejects_unknown_options_and_unsupported_methods() {
-        assert!(parse("curl --form a=b http://example.com").is_err());
+        assert!(parse("curl --resolve example.com:443:127.0.0.1 http://example.com").is_err());
+        let form = parse("curl --form a=b http://example.com").expect("--form is supported");
+        assert_eq!(form.body_type, BodyType::MultipartForm);
+        assert_eq!(form.form_params[0].name, "a");
+        assert_eq!(form.form_params[0].value, "b");
         assert_eq!(
             parse("curl -X PATCH http://example.com")
                 .expect("PATCH is supported")
@@ -452,6 +505,42 @@ mod tests {
         assert_eq!(request_name(&get), "GET echo");
         let host_only = parse("curl https://api.example.com").unwrap();
         assert_eq!(request_name(&host_only), "GET api.example.com");
+    }
+
+    #[test]
+    fn multipart_form_flags_roundtrip_through_generate_and_parse() {
+        let parsed = parse(
+            "curl -F 'user=alice' -F 'avatar=@/tmp/a.png;filename=pic.png;type=image/png' http://example.com/upload",
+        )
+        .expect("parse multipart curl");
+        assert_eq!(parsed.body_type, BodyType::MultipartForm);
+        assert_eq!(parsed.method, Some(MethodChoice::Post));
+        assert_eq!(parsed.form_params.len(), 2);
+        assert!(!parsed.form_params[0].is_file);
+        assert_eq!(parsed.form_params[0].value, "alice");
+        assert!(parsed.form_params[1].is_file);
+        assert_eq!(parsed.form_params[1].file_name.as_deref(), Some("pic.png"));
+        assert_eq!(
+            parsed.form_params[1].file_content_type.as_deref(),
+            Some("image/png")
+        );
+
+        let mut draft = crate::state::RequestDraft::new("upload", None);
+        draft.method = MethodChoice::Post;
+        draft.url = rune::TextEdit::new("http://example.com/upload");
+        draft.body_type = BodyType::MultipartForm;
+        let file = KvPair {
+            name: "avatar".to_owned(),
+            is_file: true,
+            file_path: Some(std::path::PathBuf::from("/tmp/a.png")),
+            ..KvPair::default()
+        };
+        draft.params = vec![crate::state::HeaderRow::new("user", "alice"), file.into()];
+        let exported = generate(&draft.to_spec(), &[]);
+        let reimported = parse(&exported).expect("re-import generated curl");
+        assert_eq!(reimported.body_type, BodyType::MultipartForm);
+        assert_eq!(reimported.form_params.len(), 2);
+        assert!(reimported.form_params[1].is_file);
     }
 
     #[test]

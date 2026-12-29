@@ -539,25 +539,11 @@ fn export_node(node: &TreeNode) -> serde_json::Value {
 
 fn export_url(spec: &RequestSpec) -> serde_json::Value {
     let query: Vec<&KvPair> = spec.query_params.iter().filter(|p| p.is_named()).collect();
-    let mut raw = spec.url.trim().to_owned();
-    if !query.is_empty() {
-        let separator = if raw.contains('?') {
-            if raw.ends_with('?') || raw.ends_with('&') {
-                ""
-            } else {
-                "&"
-            }
-        } else {
-            "?"
-        };
-        raw.push_str(separator);
-        let joined = query
-            .iter()
-            .map(|p| format!("{}={}", p.name.trim(), p.value))
-            .collect::<Vec<_>>()
-            .join("&");
-        raw.push_str(&joined);
-    }
+    let pairs: Vec<(String, String)> = query
+        .iter()
+        .map(|p| (p.name.trim().to_owned(), p.value.clone()))
+        .collect();
+    let raw = crate::state::http::append_query(spec.url.trim(), &pairs);
     let query_json: Vec<serde_json::Value> = query
         .iter()
         .map(|p| {
@@ -581,7 +567,7 @@ fn export_url(spec: &RequestSpec) -> serde_json::Value {
         }
         if !path_and_query.is_empty() {
             let path = path_and_query
-                .split('?')
+                .split(['?', '#'])
                 .next()
                 .unwrap_or("")
                 .split('/')
@@ -725,6 +711,18 @@ fn export_request(name: &str, spec: &RequestSpec) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn export_url_appends_encoded_query_before_fragment() {
+        let mut draft = RequestDraft::new("Search", None);
+        draft.url = rune::TextEdit::new("https://api.test/items#section");
+        draft.query_params = vec![crate::state::HeaderRow::new("q", "a b&c")];
+        let url = export_url(&draft.to_spec());
+        assert_eq!(url["raw"], "https://api.test/items?q=a%20b%26c#section");
+        assert_eq!(url["query"][0]["key"], "q");
+        assert_eq!(url["query"][0]["value"], "a b&c");
+        assert_eq!(url["path"], serde_json::json!(["items"]));
+    }
 
     #[test]
     fn parse_postman_collection_basic() {

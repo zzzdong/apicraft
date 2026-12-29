@@ -241,3 +241,16 @@ fn clone_node_copies_requests_and_folders_with_new_ids() {
             .all(|child| child.id() != get_id && child.id() != cloned_request)
     );
 }
+
+#[test]
+fn deleting_a_request_cancels_its_in_flight_token() {
+    let mut state = PostmanState::default();
+    let post_id = state.request_id_named("Post echo").expect("post request");
+    let token = state.draft_by_id(post_id).unwrap().cancel.clone();
+    assert!(!token.is_cancelled());
+    state.delete_node(post_id);
+    assert!(
+        token.is_cancelled(),
+        "deleting a node must cancel its in-flight transport token"
+    );
+}

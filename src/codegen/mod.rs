@@ -425,6 +425,38 @@ mod tests {
     }
 
     #[test]
+    fn quotes_and_multipart_crlf_are_escaped_in_generated_snippets() {
+        let mut draft = test_draft();
+        draft.headers = vec![HeaderRow::new("X-Quote", "a\"b")];
+        let node = generate_for(&draft.to_spec(), &[], CodeGenTarget::Node);
+        assert!(
+            node.contains("\"X-Quote\": \"a\\\"b\""),
+            "header quotes must be escaped:\n{node}"
+        );
+
+        let mut upload = RequestDraft::new("upload", None);
+        upload.method = MethodChoice::Post;
+        upload.url = TextEdit::new("https://api.example.com/upload");
+        upload.body_type = BodyType::MultipartForm;
+        let mut file = HeaderRow::new("file", "");
+        file.is_file = true;
+        file.file_path = Some(std::path::PathBuf::from("/tmp/a.bin"));
+        upload.params = vec![HeaderRow::new("user", "alice"), file];
+        let swift = generate_for(&upload.to_spec(), &[], CodeGenTarget::Swift);
+        assert!(
+            swift
+                .lines()
+                .all(|line| !line.contains("Content-Disposition")
+                    || line.contains("body.append(Data(")),
+            "raw CRLF leaked out of Swift string literal:\n{swift}"
+        );
+        assert!(
+            swift.contains(r#"Content-Disposition: form-data; name=\"user\""#),
+            "escaped multipart head missing:\n{swift}"
+        );
+    }
+
+    #[test]
     fn target_ids_roundtrip_for_every_language() {
         for target in CodeGenTarget::ALL {
             assert_eq!(CodeGenTarget::from_id(target.id()), target);

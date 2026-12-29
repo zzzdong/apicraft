@@ -225,3 +225,57 @@ fn runner_can_be_cancelled_while_running() {
     rt.frame(0.0);
     assert!(rt.find("runner-summary").is_some());
 }
+
+#[test]
+fn runner_cookies_merge_back_into_the_session() {
+    use std::io::{BufRead, BufReader, Write as _};
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind cookie server");
+    let addr = listener.local_addr().unwrap();
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                break;
+            }
+        }
+        let body = "ok";
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nSet-Cookie: sid=runner123; Path=/\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(response.as_bytes()).unwrap();
+    });
+
+    let mut rt = runtime();
+    let get_id = rt.state.request_id_named("Get hello").unwrap();
+    rt.update(|s, _| {
+        if let Some(workspace) = s
+            .workspaces
+            .iter_mut()
+            .find(|ws| ws.id == s.active_workspace_id)
+        {
+            workspace.environments[0].vars[0].value = TextEdit::new(format!("http://{addr}"));
+        }
+    });
+    rt.update(|s, tx| s.run_node(get_id, tx));
+    let summary = wait_for_runner(&mut rt);
+    assert_eq!(summary.results.len(), 1);
+    assert_eq!(summary.results[0].status, Some(200));
+    assert!(
+        summary.cookies.cookies.iter().any(|c| c.name == "sid"),
+        "run summary carries set cookies"
+    );
+    assert!(
+        rt.state
+            .cookie_jar
+            .cookies
+            .iter()
+            .any(|c| c.name == "sid" && c.value == "runner123"),
+        "cookies set during a run must be merged into the session jar"
+    );
+    handle.join().unwrap();
+}

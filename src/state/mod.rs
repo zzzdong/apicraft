@@ -460,8 +460,9 @@ impl PostmanState {
     }
 
     pub fn close_tab(&mut self, id: u64) {
-        if let Some(draft) = self.draft_by_id(id) {
+        if let Some(draft) = find_draft_mut(&mut self.active_workspace_mut().tree, id) {
             draft.cancel.cancel();
+            draft.clear_response();
         }
         let position = self.open_tabs.iter().position(|&open| open == id);
         if let Some(position) = position {
@@ -555,16 +556,15 @@ impl PostmanState {
     }
 
     pub fn delete_node(&mut self, id: u64) {
+        // Cancel in-flight requests before detaching the subtree so the drafts are still reachable.
+        if let Some(node) = find_node_mut(&mut self.active_workspace_mut().tree, id) {
+            cancel_subtree_drafts(node);
+        }
         let Some(removed) = remove_node(&mut self.active_workspace_mut().tree, id) else {
             return;
         };
         let mut removed_requests = Vec::new();
         collect_request_ids(&removed, &mut removed_requests);
-        for request_id in &removed_requests {
-            if let Some(draft) = self.draft_by_id(*request_id) {
-                draft.cancel.cancel();
-            }
-        }
         self.open_tabs.retain(|tab| !removed_requests.contains(tab));
         if removed_requests.contains(&self.active_request_id) {
             self.active_request_id = self
@@ -614,6 +614,15 @@ impl PostmanState {
     }
 
     pub fn delete_workspace(&mut self, id: u64) {
+        if let Some(workspace) = self
+            .workspaces
+            .iter_mut()
+            .find(|workspace| workspace.id == id)
+        {
+            for node in &mut workspace.tree {
+                cancel_subtree_drafts(node);
+            }
+        }
         if self.workspaces.len() > 1 {
             self.workspaces.retain(|workspace| workspace.id != id);
             if self.active_workspace_id == id {
@@ -633,6 +642,9 @@ impl PostmanState {
         let prev_env_name = self
             .active_environment_id
             .and_then(|_id| self.active_environment().map(|e| e.name.clone()));
+        for workspace in &mut self.workspaces {
+            for_each_draft_mut(&mut workspace.tree, &mut |draft| draft.clear_response());
+        }
         self.active_workspace_id = id;
         // 尝试在新工作区中保留同名环境，避免切换后环境选择被丢弃。
         self.active_environment_id = prev_env_name.as_deref().and_then(|name| {
@@ -962,11 +974,11 @@ impl PostmanState {
         self.dialog = Some(Dialog::History);
     }
 
-    /// Replay a history entry by restoring the captured request into the active draft.
     pub fn delete_history_entry(&mut self, id: u64) {
         self.history.retain(|entry| entry.id != id);
     }
 
+    /// Replay a history entry by restoring the captured request into the active draft.
     pub fn replay_history_entry(&mut self, id: u64) {
         let entry = match self.history.iter().find(|e| e.id == id) {
             Some(e) => e.clone(),
@@ -978,10 +990,9 @@ impl PostmanState {
         if let Some(request) = entry.request {
             draft.method = MethodChoice::from_label(&request.method).unwrap_or_default();
             draft.url = TextEdit::new(request.url);
-            draft.headers = draft::ui_rows(request.headers.into_iter().map(KvPair::from).collect());
-            draft.query_params =
-                draft::ui_rows(request.query_params.into_iter().map(KvPair::from).collect());
-            draft.params = draft::ui_rows(request.params.into_iter().map(KvPair::from).collect());
+            draft.headers = draft::ui_rows(request.headers);
+            draft.query_params = draft::ui_rows(request.query_params);
+            draft.params = draft::ui_rows(request.params);
             draft.body_type = request.body_type;
             draft.body = TextEdit::new(request.body);
         } else {
@@ -1014,6 +1025,7 @@ impl PostmanState {
             query_params: parsed.query_params.into_iter().map(KvPair::from).collect(),
             body_type: parsed.body_type,
             body: parsed.body,
+            params: parsed.form_params,
             ..RequestSpec::default()
         };
         let id = self.take_id();
@@ -1040,5 +1052,19 @@ impl PostmanState {
                 .map(|env| PickerOption::new(env.id.to_string(), env.name.clone())),
         );
         options
+    }
+}
+
+fn cancel_subtree_drafts(node: &mut TreeNode) {
+    match node {
+        TreeNode::Request { draft, .. } => {
+            draft.cancel.cancel();
+            draft.clear_response();
+        }
+        TreeNode::Folder { children, .. } => {
+            for child in children {
+                cancel_subtree_drafts(child);
+            }
+        }
     }
 }

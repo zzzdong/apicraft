@@ -11,6 +11,11 @@ fn js_escape(s: &str) -> String {
         .replace('\r', "\\r")
 }
 
+/// Escapes a value for a double-quoted JS string literal (headers, form fields, URLSearchParams).
+fn js_str_escape(s: &str) -> String {
+    js_escape(s).replace('"', "\\\"")
+}
+
 pub(super) fn generate_node(spec: &RequestSpec, vars: &[(String, String)]) -> String {
     let method = spec.method.label();
     let url = js_escape(&compiled_url(spec, vars));
@@ -24,8 +29,8 @@ pub(super) fn generate_node(spec: &RequestSpec, vars: &[(String, String)]) -> St
         for (name, value) in &headers {
             lines.push(format!(
                 "    \"{}\": \"{}\",",
-                js_escape(name),
-                js_escape(value)
+                js_str_escape(name),
+                js_str_escape(value)
             ));
         }
         lines.push("  },".to_owned());
@@ -57,8 +62,8 @@ pub(super) fn generate_node(spec: &RequestSpec, vars: &[(String, String)]) -> St
                 for (name, value) in substituted_params(&spec.params, vars) {
                     lines.push(format!(
                         "      \"{}\": \"{}\",",
-                        js_escape(&name),
-                        js_escape(&value)
+                        js_str_escape(&name),
+                        js_str_escape(&value)
                     ));
                 }
                 lines.push("    }),".to_owned());
@@ -70,7 +75,7 @@ pub(super) fn generate_node(spec: &RequestSpec, vars: &[(String, String)]) -> St
                     if !param.is_named() {
                         continue;
                     }
-                    let name = js_escape(&substitute_variables(param.name.trim(), vars));
+                    let name = js_str_escape(&substitute_variables(param.name.trim(), vars));
                     if param.is_file && param.file_path.is_some() {
                         let file_name = param
                             .file_name
@@ -79,12 +84,12 @@ pub(super) fn generate_node(spec: &RequestSpec, vars: &[(String, String)]) -> St
                             .unwrap_or_default();
                         lines.push(format!(
                             "    form.append(\"{name}\", new Blob([/* read file */]), \"{}\");",
-                            js_escape(&file_name)
+                            js_str_escape(&file_name)
                         ));
                     } else {
                         lines.push(format!(
                             "    form.append(\"{name}\", \"{}\");",
-                            js_escape(&substitute_variables(&param.value, vars))
+                            js_str_escape(&substitute_variables(&param.value, vars))
                         ));
                     }
                 }

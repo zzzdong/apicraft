@@ -20,6 +20,11 @@ fn kt_escape(s: &str) -> String {
     out
 }
 
+/// Removes CR/LF from values interpolated into multipart header lines.
+fn header_safe(s: &str) -> String {
+    s.replace(['\r', '\n'], "")
+}
+
 pub(super) fn generate_kotlin(spec: &RequestSpec, vars: &[(String, String)]) -> String {
     let method = spec.method.label();
     let url = kt_escape(&compiled_url(spec, vars));
@@ -67,7 +72,7 @@ pub(super) fn generate_kotlin(spec: &RequestSpec, vars: &[(String, String)]) -> 
                     if !param.is_named() {
                         continue;
                     }
-                    let name = kt_escape(&substitute_variables(param.name.trim(), vars));
+                    let name = header_safe(&substitute_variables(param.name.trim(), vars));
                     let mut head = format!("--{boundary}\r\n");
                     if param.is_file
                         && let Some(path) = &param.file_path
@@ -83,8 +88,9 @@ pub(super) fn generate_kotlin(spec: &RequestSpec, vars: &[(String, String)]) -> 
                             .as_deref()
                             .unwrap_or("application/octet-stream");
                         head.push_str(&format!(
-                            "Content-Disposition: form-data; name=\"{name}\"; filename=\"{}\"\r\nContent-Type: {content_type}\r\n\r\n",
-                            kt_escape(&file_name)
+                            "Content-Disposition: form-data; name=\"{name}\"; filename=\"{}\"\r\nContent-Type: {}\r\n\r\n",
+                            header_safe(&file_name),
+                            header_safe(content_type)
                         ));
                         chunks.push(format!("\"{}\".toByteArray()", kt_escape(&head)));
                         chunks.push(format!(
@@ -96,7 +102,7 @@ pub(super) fn generate_kotlin(spec: &RequestSpec, vars: &[(String, String)]) -> 
                     }
                     head.push_str(&format!(
                         "Content-Disposition: form-data; name=\"{name}\"\r\n\r\n{}\r\n",
-                        kt_escape(&substitute_variables(&param.value, vars))
+                        substitute_variables(&param.value, vars)
                     ));
                     chunks.push(format!("\"{}\".toByteArray()", kt_escape(&head)));
                 }

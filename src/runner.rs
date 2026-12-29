@@ -41,6 +41,8 @@ pub struct RunSummary {
     pub results: Vec<RunResult>,
     pub duration_ms: u64,
     pub cancelled: bool,
+    /// Cookie jar produced by the run, merged back into the session when the run lands.
+    pub cookies: CookieJar,
 }
 
 impl RunSummary {
@@ -102,6 +104,7 @@ pub fn run_requests(
         results,
         duration_ms: started.elapsed().as_millis() as u64,
         cancelled: cancel.is_cancelled(),
+        cookies: cookie_jar,
     }
 }
 
@@ -186,7 +189,7 @@ fn run_one(
                     &spec.tests,
                     response.status,
                     &response.reason,
-                    &response.body,
+                    &response.body_for_processing(),
                     &response.headers,
                 );
             }
@@ -257,6 +260,9 @@ impl PostmanState {
         };
         self.runner_running = false;
         self.runner_cancel = None;
+        for cookie in summary.cookies.cookies.clone() {
+            self.cookie_jar.set_cookie(cookie);
+        }
         self.runner_summary = Some(summary);
         true
     }

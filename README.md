@@ -71,7 +71,7 @@ docs/
 src/
   main.rs         # Application entry
   app.rs          # Scenes, lifecycle, root view, keyboard shortcuts
-  codegen/        # Per-language code generators (Python, Node, Go, PowerShell, Java, C#, Rust)
+  codegen/        # Per-language code generators (14 languages + raw HTTP message)
   curl.rs         # cURL import/export from the canonical request spec
   openapi.rs      # OpenAPI 3.x / Swagger 2.0 import
   postman.rs      # Postman Collection v2.1 import/export

@@ -22,7 +22,7 @@ clean and modular.
 
 ## Current status
 
-Implemented and covered by the headless test suite (134 tests):
+Implemented and covered by the headless test suite (153 tests):
 
 - **Requests:** 9 HTTP methods; params, headers, auth (Basic, Bearer, API Key, Digest); bodies
   (none, urlencoded, multipart with binary files, JSON, XML, HTML, JavaScript, raw text);
@@ -46,7 +46,8 @@ Implemented and covered by the headless test suite (134 tests):
 - **Interop & codegen:** cURL import/export, **OpenAPI 3.x / Swagger 2.0 import v2** (`$ref`
   resolution, schema-derived examples, parameter examples/defaults, security schemes → auth,
   servers → `base_url` environment, grouping by tag), Postman import, code generation dialog with
-  copy for 8 targets: cURL, Python, Node.js, Go, PowerShell, Java, C#, Rust.
+  copy for 15 targets: cURL, Python, Node.js, Go, PowerShell, Java, C#, Rust, Ruby, PHP, Dart,
+  Kotlin, Swift, C and raw HTTP/1.1 message.
 - **Cookies:** RFC 6265-style jar (domain/path/secure/expiry), cookie manager dialog to inspect
   and delete cookies.
 - **Usability:** Cancel button while sending, Ctrl/Cmd+Enter send, Ctrl/Cmd+N new request,

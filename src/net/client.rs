@@ -144,6 +144,7 @@ fn resolve_proxy(
 
 fn matches_no_proxy(list: &str, host: &str, port: u16) -> bool {
     let host_lc = host.to_ascii_lowercase();
+    let host_cmp = host_lc.trim_start_matches('[').trim_end_matches(']');
     for entry in list.split(',') {
         let entry = entry.trim();
         if entry.is_empty() {
@@ -152,17 +153,27 @@ fn matches_no_proxy(list: &str, host: &str, port: u16) -> bool {
         if entry == "*" {
             return true;
         }
-        let (host_rule, port_rule) = match entry.rsplit_once(':') {
-            Some((h, p)) if !h.contains(':') && p.parse::<u16>().is_ok() => {
-                (h, p.parse::<u16>().ok())
+        let (host_rule, port_rule) = if let Some(rest) = entry.strip_prefix('[')
+            && let Some((bracketed, tail)) = rest.split_once(']')
+        {
+            (
+                bracketed,
+                tail.strip_prefix(':').and_then(|p| p.parse::<u16>().ok()),
+            )
+        } else {
+            match entry.rsplit_once(':') {
+                Some((h, p)) if !h.contains(':') && p.parse::<u16>().is_ok() => {
+                    (h, p.parse::<u16>().ok())
+                }
+                _ => (entry, None),
             }
-            _ => (entry, None),
         };
         if port_rule.is_some_and(|rule| rule != port) {
             continue;
         }
         let rule = host_rule.trim_start_matches('.').to_ascii_lowercase();
-        if host_lc == rule || host_lc.ends_with(&format!(".{rule}")) {
+        let rule_cmp = rule.trim_start_matches('[').trim_end_matches(']');
+        if host_cmp == rule_cmp || host_cmp.ends_with(&format!(".{rule_cmp}")) {
             return true;
         }
     }
@@ -327,5 +338,8 @@ mod tests {
         assert!(matches_no_proxy("127.0.0.1:8080", "127.0.0.1", 8080));
         assert!(!matches_no_proxy("127.0.0.1:8080", "127.0.0.1", 80));
         assert!(matches_no_proxy("*", "example.com", 443));
+        assert!(matches_no_proxy("[::1]:8080, .internal", "[::1]", 8080));
+        assert!(matches_no_proxy("[::1]", "[::1]", 443));
+        assert!(!matches_no_proxy("[::1]:8080", "[::1]", 80));
     }
 }

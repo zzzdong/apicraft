@@ -263,16 +263,40 @@ pub struct HistoryRequest {
     pub method: String,
     #[serde(default)]
     pub url: String,
-    #[serde(default)]
-    pub headers: Vec<(String, String)>,
-    #[serde(default)]
-    pub query_params: Vec<(String, String)>,
+    #[serde(default, deserialize_with = "deserialize_kv_pairs")]
+    pub headers: Vec<KvPair>,
+    #[serde(default, deserialize_with = "deserialize_kv_pairs")]
+    pub query_params: Vec<KvPair>,
     #[serde(default)]
     pub body_type: BodyType,
     #[serde(default)]
     pub body: String,
-    #[serde(default)]
-    pub params: Vec<(String, String)>,
+    #[serde(default, deserialize_with = "deserialize_kv_pairs")]
+    pub params: Vec<KvPair>,
+}
+
+/// Accepts both legacy `(name, value)` pair arrays and full `KvPair` objects in saved history.
+fn deserialize_kv_pairs<'de, D>(deserializer: D) -> Result<Vec<KvPair>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let values = Vec::<serde_json::Value>::deserialize(deserializer)?;
+    values
+        .into_iter()
+        .map(|value| {
+            if let Some((name, val)) = value.as_array().and_then(|items| {
+                if items.len() >= 2 {
+                    Some((items[0].as_str()?, items[1].as_str()?))
+                } else {
+                    None
+                }
+            }) {
+                Ok(KvPair::new(name, val))
+            } else {
+                serde_json::from_value(value).map_err(serde::de::Error::custom)
+            }
+        })
+        .collect()
 }
 
 impl RequestHistoryEntry {
@@ -743,6 +767,33 @@ pub struct PollOutcome {
     pub response: Option<ResponseView>,
 }
 
+/// Upper bound on bytes read from a streamed body file for tests and variable extraction.
+pub const MAX_PROCESSING_BODY_BYTES: usize = 16 * 1024 * 1024;
+
+impl ResponseView {
+    /// Body visible to test scripts and response variable extraction.
+    ///
+    /// Streamed responses keep only a 64 KiB preview in `body`, so read the full body from
+    /// `body_file` (bounded by [`MAX_PROCESSING_BODY_BYTES`]) when present.
+    pub fn body_for_processing(&self) -> String {
+        if let Some(path) = &self.body_file
+            && let Ok(mut file) = std::fs::File::open(path)
+        {
+            use std::io::Read as _;
+            let mut buf = Vec::new();
+            if file
+                .by_ref()
+                .take(MAX_PROCESSING_BODY_BYTES as u64)
+                .read_to_end(&mut buf)
+                .is_ok()
+            {
+                return String::from_utf8_lossy(&buf).into_owned();
+            }
+        }
+        self.body.clone()
+    }
+}
+
 pub const DEFAULT_SCRIPT: &str =
     "setHeader(\"X-Client\", \"apicraft\");\nsetQuery(\"source\", \"rune\");";
 pub const DEFAULT_TESTS: &str =
@@ -907,8 +958,7 @@ impl RequestDraft {
             .map(|_| PickerState::new())
             .collect();
         self.extracted_variables.clear();
-        self.response = None;
-        self.response_body = TextEdit::new("");
+        self.clear_response();
         self.error = None;
         self.in_flight = false;
         self.cancel.cancel();
@@ -917,6 +967,19 @@ impl RequestDraft {
             Some(waker) => Latest::new(waker),
             None => Latest::default(),
         };
+    }
+
+    /// Clears the displayed response and removes any streamed temporary body file.
+    pub(crate) fn clear_response(&mut self) {
+        if let Some(path) = self
+            .response
+            .as_ref()
+            .and_then(|response| response.body_file.as_ref())
+        {
+            std::fs::remove_file(path).ok();
+        }
+        self.response = None;
+        self.response_body = TextEdit::new("");
     }
 
     /// Creates an independent copy with fresh runtime state and the given waker.
@@ -1038,8 +1101,7 @@ impl RequestDraft {
                     }
                     crate::state::spec::CompileError::Request(_) => TextEdit::new(""),
                 };
-                self.response = None;
-                self.response_body = TextEdit::new("");
+                self.clear_response();
                 self.error = Some(match err {
                     crate::state::spec::CompileError::Script(_) => {
                         format!("Pre-request script failed: {message}")
@@ -1068,8 +1130,7 @@ impl RequestDraft {
 
         self.in_flight = true;
         self.error = None;
-        self.response = None;
-        self.response_body = TextEdit::new("");
+        self.clear_response();
 
         self.latest.request((), move |()| {
             let mut result = execute_http(compiled.clone(), settings.clone(), cancel.clone());
@@ -1113,26 +1174,15 @@ impl RequestDraft {
         let request_snapshot = HistoryRequest {
             method: spec.method.label().to_owned(),
             url: spec.url.clone(),
-            headers: spec
-                .headers
-                .iter()
-                .filter(|p| p.is_named())
-                .map(|p| (p.name.clone(), p.value.clone()))
-                .collect(),
+            headers: spec.headers.into_iter().filter(|p| p.is_named()).collect(),
             query_params: spec
                 .query_params
-                .iter()
+                .into_iter()
                 .filter(|p| p.is_named())
-                .map(|p| (p.name.clone(), p.value.clone()))
                 .collect(),
             body_type: spec.body_type,
             body: spec.body.clone(),
-            params: spec
-                .params
-                .iter()
-                .filter(|p| p.is_named())
-                .map(|p| (p.name.clone(), p.value.clone()))
-                .collect(),
+            params: spec.params.into_iter().filter(|p| p.is_named()).collect(),
         };
         match result {
             Ok(response) => {
@@ -1152,7 +1202,7 @@ impl RequestDraft {
                         &self.tests.text,
                         response.status,
                         &response.reason,
-                        &response.body,
+                        &response.body_for_processing(),
                         &response.headers,
                     );
                     if let Some(resp) = self.response.as_mut() {
@@ -1188,8 +1238,7 @@ impl RequestDraft {
                 }
             }
             Err(message) => {
-                self.response = None;
-                self.response_body = TextEdit::new("");
+                self.clear_response();
                 self.error = Some(message.clone());
                 let mut entry = RequestHistoryEntry::new(
                     next_history_id,
@@ -1237,7 +1286,7 @@ pub(crate) fn build_digest_authorization(
     let mut nonce = String::new();
     let mut qop = String::new();
     let mut opaque = String::new();
-    for part in rest.split(',') {
+    for part in split_challenge_params(rest) {
         let part = part.trim();
         if let Some((key, value)) = part.split_once('=') {
             let key = key.trim();
@@ -1304,8 +1353,36 @@ pub(crate) fn build_digest_authorization(
     Some(format!("Digest {}", parts.join(", ")))
 }
 
+/// Splits comma-separated challenge parameters without breaking on commas inside quotes.
+fn split_challenge_params(input: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (idx, ch) in input.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_quotes => escaped = true,
+            '"' => in_quotes = !in_quotes,
+            ',' if !in_quotes => {
+                parts.push(input[start..idx].trim());
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(input[start..].trim());
+    parts
+}
+
 fn escape_quotes(value: &str) -> String {
-    value.replace('\\', "\\\\").replace('"', "\\\"")
+    value
+        .replace(['\r', '\n'], "")
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
 }
 
 fn md5_hex(input: String) -> String {
@@ -1329,6 +1406,52 @@ pub fn extract_response_variable(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn digest_authorization_keeps_commas_inside_quoted_realm() {
+        let headers = vec![(
+            "WWW-Authenticate".to_owned(),
+            "Digest realm=\"acme, inc.\", nonce=\"abc123\", qop=\"auth,auth-int\", opaque=\"op\""
+                .to_owned(),
+        )];
+        let auth = build_digest_authorization(
+            &headers,
+            &http::Method::GET,
+            "https://api.test/items",
+            "alice",
+            "secret",
+        )
+        .expect("digest header");
+        assert!(auth.contains("realm=\"acme, inc.\""), "{auth}");
+        assert!(auth.contains("qop=\"auth\""), "{auth}");
+        assert!(auth.contains("opaque=\"op\""), "{auth}");
+    }
+
+    #[test]
+    fn body_for_processing_reads_streamed_response_file() {
+        let path =
+            std::env::temp_dir().join(format!("apicraft-processing-{}.bin", std::process::id()));
+        let full = format!("{}token=SECRET_TOKEN", "x".repeat(100_000));
+        std::fs::write(&path, &full).unwrap();
+        let response = ResponseView {
+            status: 200,
+            reason: "OK".to_owned(),
+            body: "xxxx".to_owned(),
+            bytes_received: full.len() as u64,
+            body_file: Some(path.clone()),
+            headers: vec![],
+            duration_ms: 0,
+            test_results: vec![],
+            final_url: None,
+        };
+        assert_eq!(response.body_for_processing(), full);
+        let var = ResponseVariable::new("token", ResponseVariableSource::Regex, r"token=(\w+)");
+        assert_eq!(
+            extract_response_variable(&response, &var),
+            Some("SECRET_TOKEN".to_owned())
+        );
+        std::fs::remove_file(&path).ok();
+    }
 
     #[test]
     fn extract_response_variable_from_header() {

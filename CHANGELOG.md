@@ -4,6 +4,22 @@ All notable changes to APICraft will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+- Query parameters are now inserted before URL fragments in compiled requests and Postman exports, and are percent-encoded in exported `raw` URLs.
+- Deleting a request or folder now cancels its in-flight transport token and cleans up streamed temporary response files; errors, resets and tab/workspace switches also clean up temporary files.
+- Cookies set during a collection run are merged back into the session cookie jar.
+- cURL import supports `-F`/`--form` (including `@file`, `;filename=` and `;type=`), so exported multipart cURL commands round-trip.
+- Node.js, Swift and Kotlin code generation escapes quotes and multipart CRLF correctly; the Swift/Kotlin multipart heads no longer produce invalid syntax or double-escaped values.
+- Test scripts and response variable extraction read the full streamed body file (up to 16 MiB) instead of only the 64 KiB preview.
+- Redirect resolution normalizes `.`/`..` path segments, `NO_PROXY` handles bracketed IPv6 hosts with ports, and Digest challenge parsing tolerates commas inside quoted values.
+- Multipart header fields and Digest authorization values strip CR/LF to prevent header injection; the import file picker callback no longer panics if the dialog changes while selecting a file.
+- Settings theme selector can return to `System`, cookie deletion targets cookie identity rather than a stale index, and history replay preserves multipart file fields (with backward-compatible loading of older history entries).
+
+### Technical notes
+- 153 unit and headless UI tests.
+
 ## [0.1.0] - 2026-12-28
 
 ### Added

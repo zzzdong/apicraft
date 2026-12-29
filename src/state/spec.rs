@@ -20,7 +20,7 @@ use crate::state::{
 };
 
 /// Plain-data key/value row (optionally a multipart file part).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct KvPair {
     pub name: String,
     pub value: String,
@@ -123,7 +123,8 @@ impl ResponseVariableSpec {
                 .map(|(_, value)| value.clone()),
             ResponseVariableSource::Regex => {
                 let re = regex::Regex::new(&self.expression).ok()?;
-                re.captures(&response.body)
+                let body = response.body_for_processing();
+                re.captures(&body)
                     .and_then(|caps| caps.get(1).map(|m| m.as_str().to_owned()))
             }
             ResponseVariableSource::JsonPath => {
@@ -132,7 +133,8 @@ impl ResponseVariableSpec {
                 if path.is_empty() {
                     return None;
                 }
-                let value: serde_json::Value = serde_json::from_str(&response.body).ok()?;
+                let body = response.body_for_processing();
+                let value: serde_json::Value = serde_json::from_str(&body).ok()?;
                 let mut current = &value;
                 for segment in path.split('.') {
                     current = current.get(segment)?;
@@ -272,7 +274,7 @@ pub fn encode_multipart_form(params: &[KvPair], boundary: &str) -> Result<Vec<u8
         parts.extend_from_slice(
             format!(
                 "Content-Disposition: form-data; name=\"{}\"",
-                escape_quotes(name)
+                escape_quotes(&strip_crlf(name))
             )
             .as_bytes(),
         );
@@ -291,14 +293,14 @@ pub fn encode_multipart_form(params: &[KvPair], boundary: &str) -> Result<Vec<u8
                         .into_owned()
                 });
             parts.extend_from_slice(
-                format!("; filename=\"{}\"", escape_quotes(&file_name)).as_bytes(),
+                format!("; filename=\"{}\"", escape_quotes(&strip_crlf(&file_name))).as_bytes(),
             );
             let ct = param
                 .file_content_type
                 .clone()
                 .or_else(|| mime_from_path(path))
                 .unwrap_or_else(|| "application/octet-stream".to_owned());
-            parts.extend_from_slice(format!("\r\nContent-Type: {ct}").as_bytes());
+            parts.extend_from_slice(format!("\r\nContent-Type: {}", strip_crlf(&ct)).as_bytes());
             parts.extend_from_slice(b"\r\n\r\n");
             let data = std::fs::read(path)
                 .map_err(|err| format!("Could not read upload file '{}': {err}", path.display()))?;
@@ -318,6 +320,11 @@ pub fn encode_multipart_form(params: &[KvPair], boundary: &str) -> Result<Vec<u8
 
 fn escape_quotes(value: &str) -> String {
     value.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// Removes CR/LF from values interpolated into MIME or HTTP header lines.
+fn strip_crlf(value: &str) -> String {
+    value.replace(['\r', '\n'], "")
 }
 
 fn mime_from_path(path: &std::path::Path) -> Option<String> {
@@ -583,6 +590,29 @@ mod tests {
         assert!(text.contains("Content-Type: application/octet-stream"));
         assert!(body.windows(binary.len()).any(|window| window == binary));
         assert!(text.ends_with("--boundary--\r\n"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn multipart_header_fields_strip_crlf_injection() {
+        let dir = std::env::temp_dir().join(format!("apicraft-spec-crlf-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("payload.bin");
+        std::fs::write(&file_path, b"data").unwrap();
+
+        let params = vec![KvPair {
+            name: "field\r\nX-Injected: yes".to_owned(),
+            value: String::new(),
+            is_file: true,
+            file_path: Some(file_path),
+            file_name: Some("name\r\nX-Evil: 1".to_owned()),
+            file_content_type: Some("text/plain\r\nX-Bad: 2".to_owned()),
+        }];
+        let body = encode_multipart_form(&params, "boundary").expect("encode multipart");
+        let text = String::from_utf8_lossy(&body);
+        assert!(!text.contains("\r\nX-Injected"));
+        assert!(!text.contains("\r\nX-Evil"));
+        assert!(!text.contains("\r\nX-Bad"));
         std::fs::remove_dir_all(&dir).ok();
     }
 
